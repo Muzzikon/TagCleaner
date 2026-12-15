@@ -60,6 +60,7 @@ final class Workspace {
 
     record Detail(Row row, Documents.Tags tags, boolean backup, String readFailure) {}
     record Queued(Documents.Artwork artwork, Bitmap preview) {}
+    record StorageRequest(Runnable retry, boolean copy) {}
     private record Opened(Detail detail, Bitmap queuedPreview) {}
     private record Saved(Documents.Save result, Detail refreshed) {}
     private record Scan(Row row, Documents.Tags tags, String error) {}
@@ -85,6 +86,7 @@ final class Workspace {
     Detail detail;
     Queued queued;
     Documents.BackupStats backupInfo;
+    StorageRequest storageNotice, storageSettings;
     List<CoverSearch.Candidate> candidates = new ArrayList<>();
     JSONObject draft = new JSONObject();
     boolean busy;
@@ -297,10 +299,20 @@ final class Workspace {
                 detail = saved.refreshed();
                 setDraftFromTags();
             }
+            if (saved.result() == Documents.Save.ACCESS_REQUIRED) {
+                storageNotice = new StorageRequest(export == null ? () -> {
+                    if (detail == selected && fieldsCopy(draft).toString().equals(updates.toString())) {
+                        save(null, includeCover);
+                    } else {
+                        setMessage("Доступ включён. Повторите сохранение выбранного трека.");
+                    }
+                } : null, export != null);
+            }
             message = switch (saved.result()) {
                 case UNCHANGED -> "В тегах нет изменений.";
                 case UPDATED -> "Теги сохранены. Дата изменения файла сохранена.";
                 case COPIED -> "Копия сохранена с исходной датой.";
+                case ACCESS_REQUIRED -> "Для сохранения времени изменения нужен дополнительный доступ Android.";
                 case DATE_BLOCKED -> export == null
                         ? "Запись отменена. Хранилище не позволяет сохранить время изменения трека."
                         : "Копия не сохранена. Выберите папку, где можно сохранить исходное время изменения.";
@@ -330,14 +342,23 @@ final class Workspace {
         if (detail == null || busy) return;
         Detail selected = detail;
         submit("Восстанавливаем оригинал…", false, () -> {
-            return files.restore(selected.row().track, selected.tags().signature()) ? readDetail(selected.row()) : null;
+            Documents.Save result = files.restore(selected.row().track, selected.tags().signature());
+            return new Saved(result, result == Documents.Save.UPDATED ? readDetail(selected.row()) : null);
         }, restored -> {
-            if (restored == null) {
+            if (restored.result() == Documents.Save.ACCESS_REQUIRED) {
+                storageNotice = new StorageRequest(() -> {
+                    if (detail == selected) restore();
+                    else setMessage("Доступ включён. Откройте трек для восстановления.");
+                }, false);
+                message = "Для восстановления с исходным временем изменения нужен дополнительный доступ Android.";
+                return;
+            }
+            if (restored.refreshed() == null) {
                 message = "Восстановление отменено. Хранилище не позволяет сохранить время изменения трека.";
                 return;
             }
             removeQueue(selected.row());
-            detail = restored;
+            detail = restored.refreshed();
             setDraftFromTags();
             message = "Оригинал восстановлен. Время изменения файла сохранено.";
         });
@@ -438,12 +459,17 @@ final class Workspace {
         submit("Вшиваем обложки…", total > 1, () -> {
             int done = 0;
             int errors = 0;
+            boolean needsAccess = false;
             for (BatchRow item : batch) {
                 if (cancelled.get()) break;
                 Row row = item.row();
                 try {
                     Documents.Save result = files.edit(row.track, item.artwork().signature(), new JSONObject(),
                             item.artwork(), null);
+                    if (result == Documents.Save.ACCESS_REQUIRED) {
+                        needsAccess = true;
+                        throw new IllegalStateException("Для сохранения времени изменения нужен дополнительный доступ Android.");
+                    }
                     if (result == Documents.Save.DATE_BLOCKED) {
                         throw new IllegalStateException("Обложка не вшита. Хранилище не позволяет сохранить время изменения трека.");
                     }
@@ -470,9 +496,14 @@ final class Workspace {
                 int progress = ++done;
                 ui.post(() -> setMessage("Вшиваем обложки · " + progress + " из " + total));
             }
-            return new int[]{done, errors};
-        }, result -> message = (cancelled.get() ? "Остановлено · " : "Готово · ")
-                + (result[0] - result[1]) + " из " + total + (result[1] == 0 ? "" : " · ошибок: " + result[1]));
+            return new int[]{done, errors, needsAccess ? 1 : 0};
+        }, result -> {
+            message = (cancelled.get() ? "Остановлено · " : "Готово · ")
+                    + (result[0] - result[1]) + " из " + total + (result[1] == 0 ? "" : " · ошибок: " + result[1]);
+            if (!cancelled.get() && result[2] != 0) {
+                storageNotice = new StorageRequest(() -> applyQueue(only), false);
+            }
+        });
     }
 
     private void saveQueue() {

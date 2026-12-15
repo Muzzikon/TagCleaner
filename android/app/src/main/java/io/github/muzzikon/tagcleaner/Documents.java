@@ -46,7 +46,7 @@ final class Documents {
     record Tags(JSONObject fields, double duration, boolean hasCover, String signature, long modified, Bitmap preview) {}
     record Artwork(File file, String mime, int width, int height, String signature) {}
     record BackupStats(int count, long bytes) {}
-    enum Save { UNCHANGED, UPDATED, COPIED, DATE_BLOCKED }
+    enum Save { UNCHANGED, UPDATED, COPIED, DATE_BLOCKED, ACCESS_REQUIRED }
 
     private final Context context;
     private final ContentResolver resolver;
@@ -260,12 +260,12 @@ final class Documents {
         return originals == null ? new File[0] : originals;
     }
 
-    boolean restore(Track track, String signature) throws Exception {
+    Save restore(Track track, String signature) throws Exception {
         try (ParcelFileDescriptor source = open(track.uri(), "r");
              ParcelFileDescriptor target = open(track.uri(), "rw")) {
-            return python().callAttr("restore", source.getFd(), track.name(), signature,
+            return Save.valueOf(python().callAttr("restore", source.getFd(), track.name(), signature,
                     workspace.getPath(), backups.getPath(), identity(track.uri()), target.getFd(),
-                    localDateAccess(track.uri())).toBoolean();
+                    localDateAccess(track.uri())).toString());
         }
     }
 
@@ -280,7 +280,8 @@ final class Documents {
     private DocumentTimes localDateAccess(Uri uri) {
         String authority = uri.getAuthority();
         if ("com.android.externalstorage.documents".equals(authority)
-                || "com.android.providers.media.documents".equals(authority)) {
+                || "com.android.providers.media.documents".equals(authority)
+                || "com.android.providers.downloads.documents".equals(authority)) {
             return new DocumentTimes(context, uri);
         }
         return null;

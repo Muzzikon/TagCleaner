@@ -13,6 +13,7 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -46,7 +47,7 @@ import java.util.Locale;
 import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
-    private static final int FOLDER = 1, FILES = 2, ARTWORK = 3, EXPORT = 4;
+    private static final int FOLDER = 1, FILES = 2, ARTWORK = 3, EXPORT = 4, STORAGE_ACCESS = 5;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final int SPLIT_WIDTH_DP = 720;
@@ -336,6 +337,11 @@ public final class MainActivity extends Activity {
         queueAction.setEnabled(!state.busy);
         queueAction.setText(getString(R.string.apply_queued, queued));
         if (state.backupInfo != null) showBackupDialog();
+        if (state.storageNotice != null) {
+            Workspace.StorageRequest request = state.storageNotice;
+            state.storageNotice = null;
+            showStorageAccess(request);
+        }
     }
 
     private void stateMessage() {
@@ -517,17 +523,45 @@ public final class MainActivity extends Activity {
         if (state.folder != null || !state.pickedFiles.isEmpty()) entries.add(0, 5, 2, "Пересканировать библиотеку");
         if (state.queueSize() > 0) entries.add(0, 6, 3, "Вшить обложки из очереди");
         entries.add(0, 7, 4, "Резервные копии");
+        if (Build.VERSION.SDK_INT >= 30 && !DocumentTimes.hasFullAccess()) {
+            entries.add(0, 8, 5, "Доступ для сохранения дат");
+        }
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case FOLDER, FILES -> chooseAudio(item.getItemId());
                 case 5 -> confirmDiscard(state::load);
                 case 6 -> confirmBatch(null);
                 case 7 -> state.showBackups();
+                case 8 -> showStorageAccess(new Workspace.StorageRequest(null, false));
                 default -> { return false; }
             }
             return true;
         });
         popup.show();
+    }
+
+    private void showStorageAccess(Workspace.StorageRequest request) {
+        if (Build.VERSION.SDK_INT < 30) return;
+        confirm("Доступ для сохранения дат",
+                "В системных настройках включите «Доступ ко всем файлам». TagCleaner использует его для сохранения исходного времени изменения выбранных вами треков.",
+                "Открыть настройки", () -> openStorageSettings(request));
+    }
+
+    private void openStorageSettings(Workspace.StorageRequest request) {
+        if (Build.VERSION.SDK_INT < 30) return;
+        state.storageSettings = request;
+        Intent settings = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.fromParts("package", getPackageName(), null));
+        try {
+            startActivityForResult(settings, STORAGE_ACCESS);
+        } catch (ActivityNotFoundException unavailable) {
+            try {
+                startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), STORAGE_ACCESS);
+            } catch (ActivityNotFoundException missingSettings) {
+                state.storageSettings = null;
+                state.setMessage("Не удалось открыть системные настройки доступа к файлам.");
+            }
+        }
     }
 
     private void confirmBatch(Workspace.Row row) {
@@ -614,6 +648,20 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == STORAGE_ACCESS) {
+            Workspace.StorageRequest storage = state.storageSettings;
+            state.storageSettings = null;
+            if (!DocumentTimes.hasFullAccess()) {
+                state.setMessage("Доступ к файлам не выдан.");
+            } else if (storage != null && storage.copy() && state.detail != null) {
+                export();
+            } else if (storage != null && storage.retry() != null) {
+                storage.retry().run();
+            } else {
+                state.setMessage("Доступ к файлам включён.");
+            }
+            return;
+        }
         if (result != RESULT_OK || data == null) return;
         Uri uri = data.getData();
         if ((request == ARTWORK || request == EXPORT) && state.detail == null) {

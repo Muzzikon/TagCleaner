@@ -94,6 +94,27 @@ class MobileTags(unittest.TestCase):
         self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
         self.assertFalse(mobile.backup_path(self.root, 'test-uri').exists())
 
+    def test_requests_access_only_for_a_local_document_without_a_grant(self):
+        access = Mock()
+        access.canRequestAccess.return_value = True
+        with (patch.object(mobile, 'timestamp_setter', return_value=None),
+              patch.object(mobile, 'shared_document_path', return_value='/storage/Music/track.wav') as path,
+              patch.object(mobile, 'write_contents') as write, self.audio.open('r+b') as audio):
+            descriptor = audio.fileno()
+            snapshot = mobile.describe(descriptor)
+            self.assertEqual(self.edit(descriptor, snapshot, {'title': 'changed'}, local_access=access),
+                             'ACCESS_REQUIRED')
+            path.side_effect = OSError('There is no local file')
+            self.assertEqual(self.edit(descriptor, snapshot, {'title': 'changed'}, local_access=access),
+                             'DATE_BLOCKED')
+            access.canRequestAccess.return_value = False
+            path.side_effect = AssertionError('The grant is already available')
+            self.assertEqual(self.edit(descriptor, snapshot, {'title': 'changed'}, local_access=access),
+                             'DATE_BLOCKED')
+            write.assert_not_called()
+        self.assertEqual(self.audio.read_bytes(), self.original)
+        self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
+
     def test_local_timestamp_is_used_after_descriptor_refuses_it(self):
         access = Mock()
         access.grantEquivalentAccess.return_value = True
@@ -115,8 +136,8 @@ class MobileTags(unittest.TestCase):
             self.assertEqual(local.call_count, 3)
             self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
             self.assertEqual(File(self.audio).tags['TIT2'].text, ['changed'])
-            self.assertTrue(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
-                                           self.root, self.root, 'test-uri', local_access=access))
+            self.assertEqual(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
+                                            self.root, self.root, 'test-uri', local_access=access), 'UPDATED')
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
 
@@ -189,13 +210,13 @@ class MobileTags(unittest.TestCase):
         with self.audio.open('r+b') as audio:
             descriptor = audio.fileno()
             with patch.object(mobile, 'can_restore_times', return_value=False):
-                self.assertFalse(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
-                                                self.root, self.root, 'test-uri'))
+                self.assertEqual(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
+                                                self.root, self.root, 'test-uri'), 'DATE_BLOCKED')
             self.assertEqual(self.audio.read_bytes(), edited)
             self.assertEqual(self.audio.stat().st_mtime_ns, new_time)
             with patch.object(mobile, 'restore_times', side_effect=lambda _, times: os.utime(self.audio, ns=times)):
-                self.assertTrue(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
-                                               self.root, self.root, 'test-uri'))
+                self.assertEqual(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
+                                                self.root, self.root, 'test-uri'), 'UPDATED')
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertEqual(self.audio.stat().st_mtime_ns, new_time)
 

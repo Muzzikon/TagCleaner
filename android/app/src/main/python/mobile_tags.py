@@ -169,14 +169,20 @@ def restore_times(descriptor, times):
         raise OSError('Хранилище изменило дату файла.')
 
 
-def local_document_path(reader, writer):
-    # A DocumentsProvider can give us a FUSE reader and a passthrough writer.
+def shared_document_path(reader, writer):
     read_path = os.readlink(f'/proc/self/fd/{reader}')
     if not read_path.startswith('/storage/') or os.readlink(f'/proc/self/fd/{writer}') != read_path:
         raise OSError('Хранилище не предоставило локальный путь к выбранному файлу.')
-    if not os.path.samestat(os.stat(read_path, follow_symlinks=False), os.fstat(writer)):
-        raise OSError('Путь больше не указывает на выбранный файл.')
     return read_path
+
+
+def local_document_path(reader, writer):
+    # A DocumentsProvider can expose different views of the same selected file.
+    path = shared_document_path(reader, writer)
+    path_stat = os.stat(path, follow_symlinks=False)
+    if not (os.path.samestat(path_stat, os.fstat(writer)) or os.path.samestat(path_stat, os.fstat(reader))):
+        raise OSError('Путь больше не указывает на выбранный файл.')
+    return path
 
 
 def restore_local_mtime(reader, writer, path, times):
@@ -213,6 +219,17 @@ def timestamp_setter(reader, writer, times, local_access):
     return None
 
 
+def timestamp_blocked(reader, writer, local_access):
+    if local_access is not None and local_access.canRequestAccess():
+        try:
+            shared_document_path(reader, writer)
+        except OSError:
+            pass
+        else:
+            return 'ACCESS_REQUIRED'
+    return 'DATE_BLOCKED'
+
+
 def write_with_times(descriptor, staged, set_times, times):
     write_contents(descriptor, staged)
     set_times(times)
@@ -240,7 +257,7 @@ def save_copy(source, reader, writer, staged, times, local_access):
             raise ValueError('Выберите новый пустой файл для копии трека.')
     set_times = timestamp_setter(reader, writer, times, local_access)
     if set_times is None:
-        return 'DATE_BLOCKED'
+        return timestamp_blocked(reader, writer, local_access)
     if os.fstat(writer).st_size != 0:
         raise ValueError('Файл копии изменился во время подготовки записи.')
     empty = staged.with_name('empty')
@@ -280,7 +297,7 @@ def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
                 raise ValueError('Файл изменился во время подготовки записи. Откройте его заново.')
             set_times = timestamp_setter(descriptor, writer, times, local_access)
             if set_times is None:
-                return 'DATE_BLOCKED'
+                return timestamp_blocked(descriptor, writer, local_access)
             os.replace(original, backup)
         commit(writer, staged, backup, set_times, times,
                'Запись прервана. Оригинал сохранён в резервной копии.')
@@ -305,7 +322,7 @@ def restore(descriptor, name, expected, work_dir, backup_dir, uri, write_descrip
             raise ValueError('Файл изменился во время подготовки восстановления. Откройте его заново.')
         set_times = timestamp_setter(descriptor, writer, current_times, local_access)
         if set_times is None:
-            return False
+            return timestamp_blocked(descriptor, writer, local_access)
         commit(writer, original, current, set_times, current_times,
                'Восстановление прервано. Оригинал сохранён в резервной копии.')
-    return True
+    return 'UPDATED'
