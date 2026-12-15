@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+from functools import partial
 from pathlib import Path
 
 from mutagen import File
@@ -168,25 +169,61 @@ def restore_times(descriptor, times):
         raise OSError('Хранилище изменило дату файла.')
 
 
-def can_restore_times(descriptor, times):
+def local_document_path(reader, writer):
+    # A DocumentsProvider can give us a FUSE reader and a passthrough writer.
+    read_path = os.readlink(f'/proc/self/fd/{reader}')
+    if not read_path.startswith('/storage/') or os.readlink(f'/proc/self/fd/{writer}') != read_path:
+        raise OSError('Хранилище не предоставило локальный путь к выбранному файлу.')
+    if not os.path.samestat(os.stat(read_path, follow_symlinks=False), os.fstat(writer)):
+        raise OSError('Путь больше не указывает на выбранный файл.')
+    return read_path
+
+
+def restore_local_mtime(reader, writer, path, times):
+    if local_document_path(reader, writer) != path:
+        raise OSError('Путь к выбранному файлу изменился.')
+    os.utime(path, ns=times, follow_symlinks=False)
+    if (local_document_path(reader, writer) != path
+            or os.fstat(reader).st_mtime_ns != times[1] or os.fstat(writer).st_mtime_ns != times[1]):
+        raise OSError('Время изменения выбранного файла не прошло проверку.')
+
+
+def can_restore_times(set_times, times):
     try:
-        restore_times(descriptor, times)
+        set_times(times)
     except OSError:
         return False
     return True
 
 
-def commit(descriptor, staged, original, target_times, original_times):
+def timestamp_setter(reader, writer, times, local_access):
+    via_descriptor = partial(restore_times, writer)
+    if can_restore_times(via_descriptor, times):
+        return via_descriptor
+    if local_access is not None:
+        try:
+            path = local_document_path(reader, writer)
+        except OSError:
+            return None
+        via_path = partial(restore_local_mtime, reader, writer, path)
+        if can_restore_times(via_path, times):
+            return via_path
+        if local_access.grantEquivalentAccess() and can_restore_times(via_path, times):
+            return via_path
+    return None
+
+
+def commit(descriptor, staged, original, set_times, target_times, original_times):
     try:
         write_contents(descriptor, staged)
-        if target_times is not None:
-            restore_times(descriptor, target_times)
+        if set_times is not None:
+            set_times(target_times)
         os.fsync(descriptor)
     except Exception as error:
         try:
             write_contents(descriptor, original)
-            if original_times is not None:
-                restore_times(descriptor, original_times)
+            if set_times is not None:
+                set_times(original_times)
             os.fsync(descriptor)
         except Exception as rollback:
             raise OSError('Запись прервана. Используйте «Восстановить оригинал» из резервной копии.') from rollback
@@ -194,7 +231,8 @@ def commit(descriptor, staged, original, target_times, original_times):
 
 
 def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
-         work_dir, backup_dir, uri, output_descriptor=-1, write_descriptor=-1, allow_new_date=False):
+         work_dir, backup_dir, uri, output_descriptor=-1, write_descriptor=-1, allow_new_date=False,
+         local_access=None):
     suffix = Path(name).suffix.lower()
     if suffix not in SUPPORTED_EXTENSIONS:
         raise ValueError('Формат не поддерживается.')
@@ -214,7 +252,7 @@ def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
             if os.path.samestat(os.fstat(descriptor), os.fstat(output_descriptor)):
                 raise ValueError('Выберите другое имя для копии трека.')
             write_contents(output_descriptor, staged)
-            return 2 if can_restore_times(output_descriptor, times) else 3
+            return 2 if can_restore_times(partial(restore_times, output_descriptor), times) else 3
         if not changed:
             return 0
         with tempfile.TemporaryDirectory(dir=backup_dir, prefix='staging-') as backup_stage:
@@ -225,16 +263,15 @@ def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
             check_signature(descriptor, expected)
             if signature(writer) != target_signature:
                 raise ValueError('Файл изменился во время подготовки записи. Откройте его заново.')
-            time_supported = can_restore_times(writer, times)
-            if not time_supported and not allow_new_date:
+            set_times = timestamp_setter(descriptor, writer, times, local_access)
+            if set_times is None and not allow_new_date:
                 return 4
             os.replace(original, backup)
-        target_times = times if time_supported else None
-        commit(writer, staged, backup, target_times, target_times)
-    return 1 if time_supported else 5
+        commit(writer, staged, backup, set_times, times, times)
+    return 1 if set_times is not None else 5
 
 
-def restore(descriptor, name, expected, work_dir, backup_dir, uri, write_descriptor=-1):
+def restore(descriptor, name, expected, work_dir, backup_dir, uri, write_descriptor=-1, local_access=None):
     original = backup_path(backup_dir, uri)
     check_signature(descriptor, expected)
     writer = descriptor if write_descriptor == -1 else write_descriptor
@@ -250,7 +287,6 @@ def restore(descriptor, name, expected, work_dir, backup_dir, uri, write_descrip
         check_signature(descriptor, expected)
         if signature(writer) != target_signature:
             raise ValueError('Файл изменился во время подготовки восстановления. Откройте его заново.')
-        time_supported = can_restore_times(writer, current_times)
-        commit(writer, original, current, original_times if time_supported else None,
-               current_times if time_supported else None)
-    return time_supported
+        set_times = timestamp_setter(descriptor, writer, current_times, local_access)
+        commit(writer, original, current, set_times, original_times, current_times)
+    return set_times is not None

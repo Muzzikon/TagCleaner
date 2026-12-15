@@ -5,7 +5,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from mutagen import File
 from mutagen.id3 import APIC, TXXX
@@ -39,10 +39,12 @@ class MobileTags(unittest.TestCase):
         os.utime(self.audio, ns=(self.modified, self.modified))
         self.modified = self.audio.stat().st_mtime_ns
 
-    def edit(self, descriptor, signature, updates, artwork=False, output=-1, allow_new_date=False):
+    def edit(self, descriptor, signature, updates, artwork=False, output=-1, allow_new_date=False,
+             local_access=None):
         return mobile.edit(descriptor, self.audio.name, signature, json.dumps(updates),
                            str(self.image) if artwork else '', 'image/jpeg', 64, 64,
-                           self.root, self.root, 'test-uri', output, allow_new_date=allow_new_date)
+                           self.root, self.root, 'test-uri', output, allow_new_date=allow_new_date,
+                           local_access=local_access)
 
     def test_preserves_custom_id3_and_back_cover(self):
         self.assertTrue(mobile.edit_copy(self.audio, {'artist': 'Исполнитель', 'title': '語'},
@@ -87,6 +89,53 @@ class MobileTags(unittest.TestCase):
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
         self.assertFalse(mobile.backup_path(self.root, 'test-uri').exists())
+
+    def test_local_timestamp_is_used_after_descriptor_refuses_it(self):
+        access = Mock()
+        access.grantEquivalentAccess.return_value = True
+
+        def set_local_date(reader, writer, path, times):
+            if not access.grantEquivalentAccess.called:
+                raise PermissionError('The equivalent MediaStore URI has not been granted')
+            self.assertEqual(path, str(self.audio))
+            os.utime(path, ns=times)
+
+        with (patch.object(mobile, 'restore_times', side_effect=PermissionError),
+              patch.object(mobile, 'local_document_path', return_value=str(self.audio)),
+              patch.object(mobile, 'restore_local_mtime', side_effect=set_local_date) as local,
+              self.audio.open('r+b') as audio):
+            descriptor = audio.fileno()
+            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'},
+                                       local_access=access), 1)
+            access.grantEquivalentAccess.assert_called_once()
+            self.assertEqual(local.call_count, 3)
+            self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
+            self.assertEqual(File(self.audio).tags['TIT2'].text, ['changed'])
+            self.assertTrue(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
+                                           self.root, self.root, 'test-uri', local_access=access))
+        self.assertEqual(self.audio.read_bytes(), self.original)
+        self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
+
+    def test_timestamp_path_must_identify_the_open_document(self):
+        other = self.root / 'other.wav'
+        other.write_bytes(self.original)
+        other_stat = other.stat()
+        with self.audio.open('rb') as audio:
+            descriptor = audio.fileno()
+            with (patch.object(mobile.os, 'readlink', return_value='/storage/Music/other.wav'),
+                  patch.object(mobile.os, 'stat', return_value=other_stat),
+                  self.assertRaisesRegex(OSError, 'Путь больше не указывает')):
+                mobile.local_document_path(descriptor, descriptor)
+
+    def test_timestamp_path_can_match_writer_when_reader_uses_fuse(self):
+        other = self.root / 'reader.wav'
+        other.write_bytes(self.original)
+        writer_stat = self.audio.stat()
+        document_path = '/storage/Music/track.wav'
+        with other.open('rb') as reader, self.audio.open('r+b') as writer:
+            with (patch.object(mobile.os, 'readlink', return_value=document_path),
+                  patch.object(mobile.os, 'stat', return_value=writer_stat)):
+                self.assertEqual(mobile.local_document_path(reader.fileno(), writer.fileno()), document_path)
 
     def test_allowed_new_date_keeps_original_available_for_restore(self):
         with patch.object(mobile, 'can_restore_times', return_value=False), self.audio.open('r+b') as audio:

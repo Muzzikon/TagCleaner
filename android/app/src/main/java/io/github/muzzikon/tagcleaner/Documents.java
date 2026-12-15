@@ -207,7 +207,7 @@ final class Documents {
                     cover == null ? "" : cover.file().getPath(), cover == null ? "" : cover.mime(),
                     cover == null ? 0 : cover.width(), cover == null ? 0 : cover.height(), workspace.getPath(),
                     backups.getPath(), identity(track.uri()), export == null ? -1 : output.getFd(),
-                    export == null ? output.getFd() : -1, allowNewDate).toInt();
+                    export == null ? output.getFd() : -1, allowNewDate, localDateAccess(track.uri())).toInt();
             return Save.values()[result];
         }
     }
@@ -244,7 +244,8 @@ final class Documents {
         try (ParcelFileDescriptor source = open(track.uri(), "r");
              ParcelFileDescriptor target = open(track.uri(), "rw")) {
             return python().callAttr("restore", source.getFd(), track.name(), signature,
-                    workspace.getPath(), backups.getPath(), identity(track.uri()), target.getFd()).toBoolean();
+                    workspace.getPath(), backups.getPath(), identity(track.uri()), target.getFd(),
+                    localDateAccess(track.uri())).toBoolean();
         }
     }
 
@@ -254,6 +255,15 @@ final class Documents {
         } catch (IllegalArgumentException ignored) {
             return uri.toString();
         }
+    }
+
+    private DocumentTimes localDateAccess(Uri uri) {
+        String authority = uri.getAuthority();
+        if ("com.android.externalstorage.documents".equals(authority)
+                || "com.android.providers.media.documents".equals(authority)) {
+            return new DocumentTimes(context, uri);
+        }
+        return null;
     }
 
     private ParcelFileDescriptor open(Uri uri, String mode) throws IOException {
