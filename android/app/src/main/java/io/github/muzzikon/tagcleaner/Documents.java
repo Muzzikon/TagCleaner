@@ -46,7 +46,7 @@ final class Documents {
     record Tags(JSONObject fields, double duration, boolean hasCover, String signature, long modified, Bitmap preview) {}
     record Artwork(File file, String mime, int width, int height, String signature) {}
     record BackupStats(int count, long bytes) {}
-    enum Save { UNCHANGED, UPDATED, COPIED, COPIED_WITH_NEW_DATE, DATE_BLOCKED, UPDATED_WITH_NEW_DATE }
+    enum Save { UNCHANGED, UPDATED, COPIED, DATE_BLOCKED }
 
     private final Context context;
     private final ContentResolver resolver;
@@ -195,20 +195,40 @@ final class Documents {
         return new File(artwork, name);
     }
 
-    Save edit(Track track, String signature, JSONObject tags, Artwork cover, Uri export, boolean allowNewDate) throws Exception {
+    Save edit(Track track, String signature, JSONObject tags, Artwork cover, Uri export) throws Exception {
         if (export != null && identity(export).equals(identity(track.uri()))) {
             throw new IOException("Выберите другое имя для копии трека.");
         }
         PyObject engine = python();
-        makeDirectory(backups);
+        Uri destination = export == null ? track.uri() : export;
+        if (export == null) makeDirectory(backups);
+        boolean created = false;
+        Save result = null;
         try (ParcelFileDescriptor input = open(track.uri(), "r");
-             ParcelFileDescriptor output = open(export == null ? track.uri() : export, "rw")) {
-            int result = engine.callAttr("edit", input.getFd(), track.name(), signature, tags.toString(),
-                    cover == null ? "" : cover.file().getPath(), cover == null ? "" : cover.mime(),
-                    cover == null ? 0 : cover.width(), cover == null ? 0 : cover.height(), workspace.getPath(),
-                    backups.getPath(), identity(track.uri()), export == null ? -1 : output.getFd(),
-                    export == null ? output.getFd() : -1, allowNewDate, localDateAccess(track.uri())).toInt();
-            return Save.values()[result];
+             ParcelFileDescriptor outputReader = export == null ? null : open(export, "r")) {
+            created = outputReader != null && outputReader.getStatSize() == 0 && input.getStatSize() > 0;
+            try (ParcelFileDescriptor writer = open(destination, "rw")) {
+                result = Save.valueOf(engine.callAttr("edit", input.getFd(), track.name(), signature, tags.toString(),
+                        cover == null ? "" : cover.file().getPath(), cover == null ? "" : cover.mime(),
+                        cover == null ? 0 : cover.width(), cover == null ? 0 : cover.height(), workspace.getPath(),
+                        backups.getPath(), identity(track.uri()), outputReader == null ? -1 : outputReader.getFd(),
+                        writer.getFd(), localDateAccess(destination)).toString());
+            }
+            return result;
+        } finally {
+            if (created && result != Save.COPIED) discardEmptyExport(export);
+        }
+    }
+
+    private void discardEmptyExport(Uri export) {
+        try {
+            try (ParcelFileDescriptor output = open(export, "r")) {
+                if (output.getStatSize() != 0) return;
+            }
+            // ACTION_CREATE_DOCUMENT creates a new file for this save request.
+            DocumentsContract.deleteDocument(resolver, export);
+        } catch (IOException | IllegalArgumentException | SecurityException | UnsupportedOperationException ignored) {
+            // The provider may prohibit deleting even an empty placeholder.
         }
     }
 

@@ -26,7 +26,6 @@ import android.view.inputmethod.InputMethodManager;
 import android.webkit.MimeTypeMap;
 import android.widget.BaseAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -337,7 +336,6 @@ public final class MainActivity extends Activity {
         queueAction.setEnabled(!state.busy);
         queueAction.setText(getString(R.string.apply_queued, queued));
         if (state.backupInfo != null) showBackupDialog();
-        if (state.dateWarning) showDateWarning();
     }
 
     private void stateMessage() {
@@ -414,7 +412,7 @@ public final class MainActivity extends Activity {
         action("Заполнить из имени файла", false, this::fillFromFilename);
         if (data.row().track.writable()) action("Сохранить теги", true, () -> {
             hideKeyboard();
-            state.save(null, false, false);
+            state.save(null, false);
         });
         action("Сохранить копию", !data.row().track.writable(), this::export);
         showBackupAction(data);
@@ -424,7 +422,7 @@ public final class MainActivity extends Activity {
     private void showBackupAction(Workspace.Detail data) {
         if (data.backup() && data.row().track.writable()) {
             action("Восстановить оригинал", false, () -> confirm("Восстановить оригинал?",
-                    "Последняя резервная копия заменит текущие теги и обложку. Если хранилище запрещает восстановить дату, файл получит новую.",
+                    "Последняя резервная копия заменит текущие теги и обложку с сохранением времени изменения файла.",
                     "Восстановить", state::restore));
         }
     }
@@ -535,24 +533,7 @@ public final class MainActivity extends Activity {
     private void confirmBatch(Workspace.Row row) {
         String message = row == null ? "Вшить выбранные обложки в треки текущей библиотеки?"
                 : "Вшить выбранную обложку в трек «" + row.track.name() + "»?";
-        var date = new CheckBox(this);
-        date.setText("Разрешить новую дату, если хранилище запрещает сохранить исходную");
-        date.setMinHeight(dp(48));
-        var content = column();
-        content.setPadding(dp(20), 0, dp(20), 0);
-        content.addView(date);
-        new AlertDialog.Builder(this).setTitle("Вшить обложки?").setMessage(message).setView(content)
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Вшить", (dialog, button) -> state.applyQueue(row, date.isChecked())).show();
-    }
-
-    private void showDateWarning() {
-        state.dateWarning = false;
-        new AlertDialog.Builder(this).setTitle("Хранилище не позволяет сохранить дату")
-                .setMessage("Можно сохранить отдельную копию или записать теги в исходный трек с новой датой изменения.")
-                .setNegativeButton("Отмена", null)
-                .setNeutralButton("Копия", (dialog, button) -> export())
-                .setPositiveButton("С новой датой", (dialog, button) -> state.save(null, false, true)).show();
+        confirm("Вшить обложки?", message, "Вшить", () -> state.applyQueue(row));
     }
 
     private void confirmDiscard(Runnable action) {
@@ -642,7 +623,7 @@ public final class MainActivity extends Activity {
         if (request == ARTWORK && uri != null) {
             confirmReplacement(() -> state.chooseCover(uri, null));
         } else if (request == EXPORT && uri != null) {
-            state.save(uri, state.queued != null, false);
+            state.save(uri, state.queued != null);
         } else if (request == FOLDER && uri != null) {
             persist(uri, data.getFlags());
             state.setSource(uri, new ArrayList<>());

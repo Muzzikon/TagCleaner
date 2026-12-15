@@ -62,7 +62,6 @@ final class Workspace {
     record Queued(Documents.Artwork artwork, Bitmap preview) {}
     private record Opened(Detail detail, Bitmap queuedPreview) {}
     private record Saved(Documents.Save result, Detail refreshed) {}
-    private record Restored(Detail detail, boolean datePreserved) {}
     private record Scan(Row row, Documents.Tags tags, String error) {}
     private record BatchRow(Row row, Documents.Artwork artwork) {}
 
@@ -90,7 +89,6 @@ final class Workspace {
     JSONObject draft = new JSONObject();
     boolean busy;
     boolean canCancel;
-    boolean dateWarning;
     int listRevision;
     int detailRevision;
     String message = "";
@@ -281,7 +279,7 @@ final class Workspace {
         });
     }
 
-    void save(Uri export, boolean includeCover, boolean allowNewDate) {
+    void save(Uri export, boolean includeCover) {
         if (detail == null || detail.readFailure() != null || busy) return;
         Detail selected = detail;
         JSONObject updates = fieldsCopy(draft);
@@ -291,23 +289,21 @@ final class Workspace {
             return;
         }
         submit(export == null ? "Сохраняем теги…" : "Сохраняем копию…", false, () -> {
-            Documents.Save result = files.edit(selected.row().track, selected.tags().signature(), updates, cover, export, allowNewDate);
-            boolean updated = result == Documents.Save.UPDATED || result == Documents.Save.UPDATED_WITH_NEW_DATE;
-            return new Saved(result, updated ? readDetail(selected.row()) : null);
+            Documents.Save result = files.edit(selected.row().track, selected.tags().signature(), updates, cover, export);
+            return new Saved(result, result == Documents.Save.UPDATED ? readDetail(selected.row()) : null);
         }, saved -> {
             if (saved.refreshed() != null) {
                 advanceQueue(selected.row(), selected.tags().signature(), saved.refreshed().tags().signature());
                 detail = saved.refreshed();
                 setDraftFromTags();
             }
-            dateWarning = saved.result() == Documents.Save.DATE_BLOCKED;
             message = switch (saved.result()) {
                 case UNCHANGED -> "В тегах нет изменений.";
                 case UPDATED -> "Теги сохранены. Дата изменения файла сохранена.";
                 case COPIED -> "Копия сохранена с исходной датой.";
-                case COPIED_WITH_NEW_DATE -> "Копия сохранена. Хранилище присвоило ей новую дату.";
-                case DATE_BLOCKED -> "Хранилище не разрешает восстановить дату файла.";
-                case UPDATED_WITH_NEW_DATE -> "Теги сохранены. Дата изменения файла обновилась.";
+                case DATE_BLOCKED -> export == null
+                        ? "Запись отменена. Хранилище не позволяет сохранить время изменения трека."
+                        : "Копия не сохранена. Выберите папку, где можно сохранить исходное время изменения.";
             };
         });
     }
@@ -334,14 +330,16 @@ final class Workspace {
         if (detail == null || busy) return;
         Detail selected = detail;
         submit("Восстанавливаем оригинал…", false, () -> {
-            boolean date = files.restore(selected.row().track, selected.tags().signature());
-            return new Restored(readDetail(selected.row()), date);
+            return files.restore(selected.row().track, selected.tags().signature()) ? readDetail(selected.row()) : null;
         }, restored -> {
+            if (restored == null) {
+                message = "Восстановление отменено. Хранилище не позволяет сохранить время изменения трека.";
+                return;
+            }
             removeQueue(selected.row());
-            detail = restored.detail();
+            detail = restored;
             setDraftFromTags();
-            message = restored.datePreserved() ? "Оригинал восстановлен."
-                    : "Оригинал восстановлен. Хранилище обновило дату файла.";
+            message = "Оригинал восстановлен. Время изменения файла сохранено.";
         });
     }
 
@@ -428,7 +426,7 @@ final class Workspace {
         return count;
     }
 
-    void applyQueue(Row only, boolean allowNewDate) {
+    void applyQueue(Row only) {
         var batch = new ArrayList<BatchRow>();
         for (Row row : rows) {
             Documents.Artwork cover = cover(row);
@@ -440,17 +438,15 @@ final class Workspace {
         submit("Вшиваем обложки…", total > 1, () -> {
             int done = 0;
             int errors = 0;
-            int newDates = 0;
             for (BatchRow item : batch) {
                 if (cancelled.get()) break;
                 Row row = item.row();
                 try {
                     Documents.Save result = files.edit(row.track, item.artwork().signature(), new JSONObject(),
-                            item.artwork(), null, allowNewDate);
+                            item.artwork(), null);
                     if (result == Documents.Save.DATE_BLOCKED) {
-                        throw new IllegalStateException("Хранилище запрещает восстановить дату. Разрешите новую дату или сохраните копию трека.");
+                        throw new IllegalStateException("Обложка не вшита. Хранилище не позволяет сохранить время изменения трека.");
                     }
-                    if (result == Documents.Save.UPDATED_WITH_NEW_DATE) newDates++;
                     boolean isOpen = selected != null && selected.row() == row;
                     Documents.Tags tags = files.inspect(row.track, isOpen);
                     boolean backup = isOpen && files.hasBackup(row.track.uri());
@@ -474,10 +470,9 @@ final class Workspace {
                 int progress = ++done;
                 ui.post(() -> setMessage("Вшиваем обложки · " + progress + " из " + total));
             }
-            return new int[]{done, errors, newDates};
+            return new int[]{done, errors};
         }, result -> message = (cancelled.get() ? "Остановлено · " : "Готово · ")
-                + (result[0] - result[1]) + " из " + total + (result[1] == 0 ? "" : " · ошибок: " + result[1])
-                + (result[2] == 0 ? "" : " · с новой датой: " + result[2]));
+                + (result[0] - result[1]) + " из " + total + (result[1] == 0 ? "" : " · ошибок: " + result[1]));
     }
 
     private void saveQueue() {

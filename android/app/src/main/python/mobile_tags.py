@@ -213,26 +213,44 @@ def timestamp_setter(reader, writer, times, local_access):
     return None
 
 
-def commit(descriptor, staged, original, set_times, target_times, original_times):
+def write_with_times(descriptor, staged, set_times, times):
+    write_contents(descriptor, staged)
+    set_times(times)
+    os.fsync(descriptor)
+    if os.fstat(descriptor).st_mtime_ns != times[1]:
+        raise OSError('Хранилище изменило дату файла после записи.')
+
+
+def commit(descriptor, staged, original, set_times, times, failure_message):
     try:
-        write_contents(descriptor, staged)
-        if set_times is not None:
-            set_times(target_times)
-        os.fsync(descriptor)
+        write_with_times(descriptor, staged, set_times, times)
     except Exception as error:
         try:
-            write_contents(descriptor, original)
-            if set_times is not None:
-                set_times(original_times)
-            os.fsync(descriptor)
+            write_with_times(descriptor, original, set_times, times)
         except Exception as rollback:
-            raise OSError('Запись прервана. Используйте «Восстановить оригинал» из резервной копии.') from rollback
-        raise OSError('Запись прервана. Исходный файл восстановлен.') from error
+            raise OSError(failure_message) from rollback
+        raise OSError('Запись отменена. Данные и время изменения восстановлены.') from error
+
+
+def save_copy(source, reader, writer, staged, times, local_access):
+    source_info = os.fstat(source)
+    for descriptor in (reader, writer):
+        info = os.fstat(descriptor)
+        if os.path.samestat(source_info, info) or info.st_size != 0:
+            raise ValueError('Выберите новый пустой файл для копии трека.')
+    set_times = timestamp_setter(reader, writer, times, local_access)
+    if set_times is None:
+        return 'DATE_BLOCKED'
+    if os.fstat(writer).st_size != 0:
+        raise ValueError('Файл копии изменился во время подготовки записи.')
+    empty = staged.with_name('empty')
+    empty.touch(exist_ok=False)
+    commit(writer, staged, empty, set_times, times, 'Запись копии прервана. Проверьте незавершённый файл.')
+    return 'COPIED'
 
 
 def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
-         work_dir, backup_dir, uri, output_descriptor=-1, write_descriptor=-1, allow_new_date=False,
-         local_access=None):
+         work_dir, backup_dir, uri, output_descriptor=-1, write_descriptor=-1, local_access=None):
     suffix = Path(name).suffix.lower()
     if suffix not in SUPPORTED_EXTENSIONS:
         raise ValueError('Формат не поддерживается.')
@@ -249,12 +267,9 @@ def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
         changed = edit_copy(staged, json.loads(updates), artwork_path, mime, width, height)
         check_signature(descriptor, expected)
         if output_descriptor != -1:
-            if os.path.samestat(os.fstat(descriptor), os.fstat(output_descriptor)):
-                raise ValueError('Выберите другое имя для копии трека.')
-            write_contents(output_descriptor, staged)
-            return 2 if can_restore_times(partial(restore_times, output_descriptor), times) else 3
+            return save_copy(descriptor, output_descriptor, writer, staged, times, local_access)
         if not changed:
-            return 0
+            return 'UNCHANGED'
         with tempfile.TemporaryDirectory(dir=backup_dir, prefix='staging-') as backup_stage:
             original = Path(backup_stage) / 'original'
             copy_original(descriptor, name, original)
@@ -264,22 +279,23 @@ def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
             if signature(writer) != target_signature:
                 raise ValueError('Файл изменился во время подготовки записи. Откройте его заново.')
             set_times = timestamp_setter(descriptor, writer, times, local_access)
-            if set_times is None and not allow_new_date:
-                return 4
+            if set_times is None:
+                return 'DATE_BLOCKED'
             os.replace(original, backup)
-        commit(writer, staged, backup, set_times, times, times)
-    return 1 if set_times is not None else 5
+        commit(writer, staged, backup, set_times, times,
+               'Запись прервана. Оригинал сохранён в резервной копии.')
+    return 'UPDATED'
 
 
 def restore(descriptor, name, expected, work_dir, backup_dir, uri, write_descriptor=-1, local_access=None):
     original = backup_path(backup_dir, uri)
     check_signature(descriptor, expected)
+    if not original.is_file():
+        raise FileNotFoundError('Резервная копия трека недоступна.')
     writer = descriptor if write_descriptor == -1 else write_descriptor
     target_signature = signature(writer)
     current_stat = os.fstat(descriptor)
-    original_stat = original.stat()
     current_times = (current_stat.st_atime_ns, current_stat.st_mtime_ns)
-    original_times = (original_stat.st_atime_ns, original_stat.st_mtime_ns)
     with tempfile.TemporaryDirectory(dir=work_dir) as directory:
         current = Path(directory) / 'current'
         copy_original(descriptor, name, current)
@@ -288,5 +304,8 @@ def restore(descriptor, name, expected, work_dir, backup_dir, uri, write_descrip
         if signature(writer) != target_signature:
             raise ValueError('Файл изменился во время подготовки восстановления. Откройте его заново.')
         set_times = timestamp_setter(descriptor, writer, current_times, local_access)
-        commit(writer, original, current, set_times, original_times, current_times)
-    return set_times is not None
+        if set_times is None:
+            return False
+        commit(writer, original, current, set_times, current_times,
+               'Восстановление прервано. Оригинал сохранён в резервной копии.')
+    return True

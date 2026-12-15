@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from mutagen import File
-from mutagen.id3 import APIC, TXXX
+from mutagen.id3 import APIC, TDRC, TXXX
 
 from core.cover_tags import pictures
 
@@ -32,6 +32,7 @@ class MobileTags(unittest.TestCase):
         tagged = File(self.audio)
         tagged.add_tags()
         tagged.tags.add(TXXX(encoding=3, desc='Custom', text=['should survive']))
+        tagged.tags.add(TDRC(encoding=3, text=['2018-01-25']))
         tagged.tags.add(APIC(encoding=3, mime='image/jpeg', type=4, desc='Back', data=b'back cover'))
         tagged.save()
         self.original = self.audio.read_bytes()
@@ -39,11 +40,10 @@ class MobileTags(unittest.TestCase):
         os.utime(self.audio, ns=(self.modified, self.modified))
         self.modified = self.audio.stat().st_mtime_ns
 
-    def edit(self, descriptor, signature, updates, artwork=False, output=-1, allow_new_date=False,
-             local_access=None):
+    def edit(self, descriptor, signature, updates, artwork=False, output=-1, local_access=None):
         return mobile.edit(descriptor, self.audio.name, signature, json.dumps(updates),
                            str(self.image) if artwork else '', 'image/jpeg', 64, 64,
-                           self.root, self.root, 'test-uri', output, allow_new_date=allow_new_date,
+                           self.root, self.root, 'test-uri', output, write_descriptor=output,
                            local_access=local_access)
 
     def test_preserves_custom_id3_and_back_cover(self):
@@ -55,6 +55,7 @@ class MobileTags(unittest.TestCase):
         with self.audio.open('rb') as audio:
             tags = json.loads(mobile.inspect(audio.fileno(), self.audio.name))
         self.assertEqual(tags['tags']['title'], '語')
+        self.assertEqual(tags['tags']['date'], '2018-01-25')
         self.assertTrue(tags['cover'])
 
     def test_stale_signature_leaves_original_untouched(self):
@@ -67,7 +68,7 @@ class MobileTags(unittest.TestCase):
     def test_no_changes_leaves_no_backup(self):
         with self.audio.open('r+b') as audio:
             descriptor = audio.fileno()
-            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': ''}), 0)
+            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': ''}), 'UNCHANGED')
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertFalse(mobile.backup_path(self.root, 'test-uri').exists())
 
@@ -82,10 +83,13 @@ class MobileTags(unittest.TestCase):
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertFalse(mobile.backup_path(self.root, 'test-uri').exists())
 
-    def test_refuses_new_date_without_explicit_permission(self):
-        with patch.object(mobile, 'can_restore_times', return_value=False), self.audio.open('r+b') as audio:
+    def test_refuses_tag_and_artwork_edits_when_time_cannot_be_preserved(self):
+        with (patch.object(mobile, 'can_restore_times', return_value=False),
+              patch.object(mobile, 'write_contents') as write, self.audio.open('r+b') as audio):
             descriptor = audio.fileno()
-            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'}), 4)
+            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'}), 'DATE_BLOCKED')
+            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {}, artwork=True), 'DATE_BLOCKED')
+            write.assert_not_called()
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
         self.assertFalse(mobile.backup_path(self.root, 'test-uri').exists())
@@ -106,7 +110,7 @@ class MobileTags(unittest.TestCase):
               self.audio.open('r+b') as audio):
             descriptor = audio.fileno()
             self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'},
-                                       local_access=access), 1)
+                                       local_access=access), 'UPDATED')
             access.grantEquivalentAccess.assert_called_once()
             self.assertEqual(local.call_count, 3)
             self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
@@ -137,22 +141,69 @@ class MobileTags(unittest.TestCase):
                   patch.object(mobile.os, 'stat', return_value=writer_stat)):
                 self.assertEqual(mobile.local_document_path(reader.fileno(), writer.fileno()), document_path)
 
-    def test_allowed_new_date_keeps_original_available_for_restore(self):
-        with patch.object(mobile, 'can_restore_times', return_value=False), self.audio.open('r+b') as audio:
-            descriptor = audio.fileno()
-            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'},
-                                       allow_new_date=True), 5)
-            self.assertNotEqual(self.audio.read_bytes(), self.original)
-            self.assertEqual(mobile.backup_path(self.root, 'test-uri').read_bytes(), self.original)
-            self.assertFalse(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
-                                            self.root, self.root, 'test-uri'))
+    def test_export_is_empty_when_original_time_cannot_be_preserved(self):
+        copy = self.root / 'copy.wav'
+        with (patch.object(mobile, 'can_restore_times', return_value=False),
+              self.audio.open('rb') as audio, copy.open('w+b') as output):
+            self.assertEqual(self.edit(audio.fileno(), mobile.describe(audio.fileno()), {'title': 'changed'},
+                                       output=output.fileno()), 'DATE_BLOCKED')
+        self.assertEqual(copy.stat().st_size, 0)
         self.assertEqual(self.audio.read_bytes(), self.original)
+        self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
+
+    def test_export_preserves_original_time(self):
+        copy = self.root / 'copy.wav'
+        with (patch.object(mobile, 'restore_times', side_effect=lambda _, times: os.utime(copy, ns=times)),
+              self.audio.open('rb') as audio, copy.open('w+b') as output):
+            self.assertEqual(self.edit(audio.fileno(), mobile.describe(audio.fileno()), {'title': 'changed'},
+                                       output=output.fileno()), 'COPIED')
+        self.assertEqual(File(copy).tags['TIT2'].text, ['changed'])
+        self.assertEqual(copy.stat().st_mtime_ns, self.modified)
+        self.assertEqual(self.audio.read_bytes(), self.original)
+        self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
+
+    def test_export_discards_audio_if_time_is_rejected_after_writing(self):
+        copy = self.root / 'copy.wav'
+
+        def restore_empty_copy_time(_, times):
+            if copy.stat().st_size:
+                raise PermissionError('The provider now rejects setting the time')
+            os.utime(copy, ns=times)
+
+        with (patch.object(mobile, 'restore_times', side_effect=restore_empty_copy_time),
+              self.audio.open('rb') as audio, copy.open('w+b') as output,
+              self.assertRaisesRegex(OSError, 'Запись отменена')):
+            self.edit(audio.fileno(), mobile.describe(audio.fileno()), {'title': 'changed'}, output=output.fileno())
+        self.assertEqual(copy.stat().st_size, 0)
+        self.assertEqual(self.audio.read_bytes(), self.original)
+        self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
+
+    def test_restore_keeps_current_file_time_and_refuses_to_change_it(self):
+        backup = mobile.backup_path(self.root, 'test-uri')
+        backup.write_bytes(self.original)
+        os.utime(backup, ns=(self.modified, self.modified))
+        mobile.edit_copy(self.audio, {'title': 'before restore'}, '', '', 0, 0)
+        edited = self.audio.read_bytes()
+        new_time = self.modified + 45_000_000_000
+        os.utime(self.audio, ns=(new_time, new_time))
+        with self.audio.open('r+b') as audio:
+            descriptor = audio.fileno()
+            with patch.object(mobile, 'can_restore_times', return_value=False):
+                self.assertFalse(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
+                                                self.root, self.root, 'test-uri'))
+            self.assertEqual(self.audio.read_bytes(), edited)
+            self.assertEqual(self.audio.stat().st_mtime_ns, new_time)
+            with patch.object(mobile, 'restore_times', side_effect=lambda _, times: os.utime(self.audio, ns=times)):
+                self.assertTrue(mobile.restore(descriptor, self.audio.name, mobile.describe(descriptor),
+                                               self.root, self.root, 'test-uri'))
+        self.assertEqual(self.audio.read_bytes(), self.original)
+        self.assertEqual(self.audio.stat().st_mtime_ns, new_time)
 
     @unittest.skipUnless(os.utime in os.supports_fd, 'descriptor timestamps require Unix')
     def test_commit_and_restore_preserve_mtime(self):
         with self.audio.open('r+b') as audio:
             descriptor = audio.fileno()
-            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'}, True), 1)
+            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'}, True), 'UPDATED')
             self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
             self.assertNotEqual(self.audio.read_bytes(), self.original)
             self.assertEqual(mobile.backup_path(self.root, 'test-uri').read_bytes(), self.original)
@@ -174,7 +225,7 @@ class MobileTags(unittest.TestCase):
 
         with patch.object(mobile, 'write_contents', failing_write), self.audio.open('r+b') as audio:
             descriptor = audio.fileno()
-            with self.assertRaisesRegex(OSError, 'Исходный файл восстановлен'):
+            with self.assertRaisesRegex(OSError, 'Данные и время изменения восстановлены'):
                 self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'})
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
