@@ -13,16 +13,20 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.ext.SdkExtensions;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.format.Formatter;
+import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.MimeTypeMap;
 import android.widget.BaseAdapter;
@@ -53,18 +57,22 @@ public final class MainActivity extends Activity {
     private static final int SPLIT_WIDTH_DP = 720;
 
     private Workspace state;
-    private LinearLayout root, body, library, inspector, detailContent, statusBar;
+    private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters;
     private FrameLayout details;
     private ScrollView detailScroll;
     private ListView trackList;
     private TrackAdapter adapter;
     private TextView heading, statusText, emptyText;
-    private Button menu, back, stop, section, queueAction;
-    private ProgressBar progress;
+    private Button menu, back, stop, section, queueAction, editOrder, applyOrder;
+    private TextView orderHint;
+    private ProgressBar progress, orderProgress;
     private final List<View> detailActions = new ArrayList<>();
     private int seenList = -1, seenDetail = -1, builtTab = -1, tab;
     private Workspace.Row renderedRow;
     private boolean split, backRegistered;
+    private Workspace.Row draggedTrack;
+    private int dragStart, dragY;
+    private final Runnable dragScroll = this::scrollDraggedTrack;
     private String shownQuery;
     private int shownFilter = -1;
     private OnBackInvokedCallback backCallback;
@@ -150,7 +158,7 @@ public final class MainActivity extends Activity {
         toolbar.setBackgroundColor(color(R.color.surface));
         toolbar.setPadding(dp(12), 0, dp(8), 0);
         toolbar.setMinimumHeight(dp(56));
-        back = button("‹", false, this::showLibrary);
+        back = button("‹", false, this::navigateBack);
         back.setContentDescription("К списку треков");
         back.setTextSize(26);
         toolbar.addView(back, new LinearLayout.LayoutParams(dp(48), WRAP));
@@ -166,6 +174,10 @@ public final class MainActivity extends Activity {
         menu.setContentDescription("Действия с библиотекой");
         menu.setTextSize(24);
         toolbar.addView(menu, new LinearLayout.LayoutParams(dp(48), WRAP));
+        applyOrder = button("✓", true, state::applyOrder);
+        applyOrder.setTextSize(21);
+        applyOrder.setContentDescription("Применить порядок треков");
+        toolbar.addView(applyOrder, new LinearLayout.LayoutParams(dp(52), WRAP));
         root.addView(toolbar, new LinearLayout.LayoutParams(MATCH, WRAP));
         root.addView(divider(), new LinearLayout.LayoutParams(MATCH, dp(1)));
 
@@ -197,6 +209,13 @@ public final class MainActivity extends Activity {
         statusBar.addView(statusText, new LinearLayout.LayoutParams(0, WRAP, 1));
         stop = button("Стоп", false, state::cancel);
         statusBar.addView(stop, new LinearLayout.LayoutParams(WRAP, WRAP));
+        orderProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        orderProgress.setProgressTintList(ColorStateList.valueOf(color(R.color.accent)));
+        orderProgress.setProgressBackgroundTintList(ColorStateList.valueOf(color(R.color.outline)));
+        orderProgress.setContentDescription("Прогресс сохранения порядка");
+        var barSize = new LinearLayout.LayoutParams(MATCH, dp(8));
+        barSize.setMargins(dp(12), 0, dp(12), 0);
+        root.addView(orderProgress, barSize);
         root.addView(statusBar, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         body.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
@@ -211,7 +230,7 @@ public final class MainActivity extends Activity {
 
     private LinearLayout buildLibrary() {
         LinearLayout panel = column();
-        LinearLayout filters = line();
+        LinearLayout filters = libraryFilters = line();
         filters.setPadding(dp(12), dp(8), dp(12), dp(8));
         var query = new EditText(this);
         query.setHint("Поиск треков");
@@ -239,6 +258,13 @@ public final class MainActivity extends Activity {
         panel.addView(filters, new LinearLayout.LayoutParams(MATCH, WRAP));
         queueAction = button("Вшить обложки", true, () -> confirmBatch(null));
         add(panel, queueAction, 0, 6, 12);
+        editOrder = button("Изменить порядок", false, () -> {
+            hideKeyboard();
+            state.startOrder();
+        });
+        add(panel, editOrder, 0, 8, 12);
+        orderHint = label("Зажмите трек и перетащите. Галочка сохранит новый порядок.", 14, R.color.muted, false);
+        add(panel, orderHint, 10, 10, 16);
 
         var stack = new FrameLayout(this);
         trackList = new ListView(this);
@@ -250,7 +276,7 @@ public final class MainActivity extends Activity {
         adapter = new TrackAdapter();
         trackList.setAdapter(adapter);
         trackList.setOnItemClickListener((parent, view, position, id) -> {
-            if (state.busy) return;
+            if (state.busy || state.orderPreview != null) return;
             Workspace.Row row = adapter.getItem(position);
             if (state.detail != null && state.detail.row() == row) state.open(row);
             else confirmDiscard(() -> {
@@ -258,6 +284,15 @@ public final class MainActivity extends Activity {
                 state.open(row);
             });
         });
+        trackList.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (state.busy || state.orderPreview == null) return false;
+            draggedTrack = adapter.getItem(position);
+            dragStart = position;
+            if (view.startDragAndDrop(null, new View.DragShadowBuilder(view), draggedTrack, 0)) return true;
+            draggedTrack = null;
+            return false;
+        });
+        trackList.setOnDragListener((view, event) -> dragTrack(event));
         stack.addView(trackList, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         var empty = new ScrollView(this);
@@ -288,19 +323,71 @@ public final class MainActivity extends Activity {
         inspector.addView(detailScroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
     }
 
+    private boolean dragTrack(DragEvent event) {
+        if (draggedTrack == null || event.getLocalState() != draggedTrack) return false;
+        switch (event.getAction()) {
+            case DragEvent.ACTION_DRAG_STARTED -> render();
+            case DragEvent.ACTION_DRAG_LOCATION -> {
+                dragY = Math.round(event.getY());
+                moveTrackAtPointer(false);
+                trackList.removeCallbacks(dragScroll);
+                if (edgeScroll() != 0) trackList.postOnAnimation(dragScroll);
+            }
+            case DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DROP -> trackList.removeCallbacks(dragScroll);
+            case DragEvent.ACTION_DRAG_ENDED -> {
+                trackList.removeCallbacks(dragScroll);
+                Workspace.Row finished = draggedTrack;
+                draggedTrack = null;
+                if (!event.getResult()) state.moveTrack(finished, dragStart);
+                render();
+            }
+        }
+        return true;
+    }
+
+    private int edgeScroll() {
+        int edge = Math.min(dp(64), trackList.getHeight() / 4);
+        if (dragY < edge && trackList.canScrollList(-1)) return -dp(12);
+        if (dragY > trackList.getHeight() - edge && trackList.canScrollList(1)) return dp(12);
+        return 0;
+    }
+
+    private void scrollDraggedTrack() {
+        int step = edgeScroll();
+        if (draggedTrack == null || step == 0) return;
+        trackList.scrollListBy(step);
+        moveTrackAtPointer(true);
+        trackList.postOnAnimation(dragScroll);
+    }
+
+    private void moveTrackAtPointer(boolean scrolling) {
+        int position = trackList.pointToPosition(trackList.getWidth() / 2, dragY);
+        int current = adapter.rows.indexOf(draggedTrack);
+        if (position == ListView.INVALID_POSITION || position == current) return;
+        View target = trackList.getChildAt(position - trackList.getFirstVisiblePosition());
+        if (target == null) return;
+        int middle = (target.getTop() + target.getBottom()) / 2;
+        if (scrolling || (position < current && dragY < middle) || (position > current && dragY > middle)) {
+            state.moveTrack(draggedTrack, position);
+        }
+    }
+
     private void setPanes() {
         if (trackList.getVisibility() == View.VISIBLE && library.getVisibility() == View.VISIBLE) rememberListPosition();
-        library.setLayoutParams(new LinearLayout.LayoutParams(split ? 0 : MATCH, MATCH, split ? 1f : 0));
+        boolean editing = state.orderPreview != null;
+        boolean twoPanes = split && !editing;
+        library.setLayoutParams(new LinearLayout.LayoutParams(twoPanes ? 0 : MATCH, MATCH, twoPanes ? 1f : 0));
         details.setLayoutParams(new LinearLayout.LayoutParams(split ? 0 : MATCH, MATCH, split ? 1.08f : 0));
-        library.setVisibility(split || !state.showDetail ? View.VISIBLE : View.GONE);
-        details.setVisibility(split || state.showDetail ? View.VISIBLE : View.GONE);
-        back.setVisibility(!split && state.showDetail ? View.VISIBLE : View.GONE);
-        back.setEnabled(true);
-        heading.setText(state.showDetail && !split ? "Трек" : "TagCleaner");
+        library.setVisibility(editing || split || !state.showDetail ? View.VISIBLE : View.GONE);
+        details.setVisibility(!editing && (split || state.showDetail) ? View.VISIBLE : View.GONE);
+        back.setVisibility(editing || (!split && state.showDetail) ? View.VISIBLE : View.GONE);
+        back.setText(editing ? "×" : "‹");
+        back.setContentDescription(editing ? "Отменить перестановку" : "К списку треков");
+        heading.setText(editing ? "Порядок треков" : state.showDetail && !split ? "Трек" : "TagCleaner");
         if (Build.VERSION.SDK_INT >= 33) {
-            boolean shouldRegister = !split && state.showDetail;
+            boolean shouldRegister = editing || (!split && state.showDetail);
             if (shouldRegister && !backRegistered) {
-                backCallback = this::showLibrary;
+                backCallback = this::navigateBack;
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                         OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
             } else if (!shouldRegister && backRegistered) {
@@ -311,15 +398,26 @@ public final class MainActivity extends Activity {
     }
 
     private void render() {
-        boolean listVisible = split || !state.showDetail;
-        if ((library.getVisibility() == View.VISIBLE) != listVisible) setPanes();
+        boolean editing = state.orderPreview != null;
+        boolean listVisible = editing || split || !state.showDetail;
+        if ((library.getVisibility() == View.VISIBLE) != listVisible
+                || (applyOrder.getVisibility() == View.VISIBLE) != editing) setPanes();
+        applyOrder.setVisibility(editing ? View.VISIBLE : View.GONE);
+        applyOrder.setEnabled(!state.busy && draggedTrack == null && state.orderChanged());
+        back.setEnabled(!editing || (!state.busy && draggedTrack == null));
+        menu.setVisibility(editing ? View.GONE : View.VISIBLE);
+        libraryFilters.setVisibility(editing ? View.GONE : View.VISIBLE);
+        orderHint.setVisibility(editing ? View.VISIBLE : View.GONE);
+        editOrder.setVisibility(!editing && state.filter == 0 && state.search.trim().isEmpty() && state.rows.size() > 1
+                ? View.VISIBLE : View.GONE);
+        editOrder.setEnabled(!state.busy);
         boolean sectionChanged = shownFilter != state.filter || !state.search.equals(shownQuery);
         if (seenList != state.listRevision || sectionChanged) {
             if (!sectionChanged) rememberListPosition();
             seenList = state.listRevision;
             shownFilter = state.filter;
             shownQuery = state.search;
-            adapter.rows = state.filtered();
+            adapter.rows = editing ? state.orderPreview : state.filtered();
             adapter.notifyDataSetChanged();
             if (!adapter.rows.isEmpty()) trackList.setSelectionFromTop(
                     Math.min(state.listIndex, adapter.rows.size() - 1), state.listOffset);
@@ -333,7 +431,7 @@ public final class MainActivity extends Activity {
         for (View action : detailActions) action.setEnabled(!state.busy);
         stateMessage();
         int queued = state.queueSize();
-        queueAction.setVisibility(state.filter == 4 && queued > 0 ? View.VISIBLE : View.GONE);
+        queueAction.setVisibility(!editing && state.filter == 4 && queued > 0 ? View.VISIBLE : View.GONE);
         queueAction.setEnabled(!state.busy);
         queueAction.setText(getString(R.string.apply_queued, queued));
         if (state.backupInfo != null) showBackupDialog();
@@ -346,7 +444,13 @@ public final class MainActivity extends Activity {
 
     private void stateMessage() {
         statusBar.setVisibility(state.message.isEmpty() ? View.GONE : View.VISIBLE);
-        progress.setVisibility(state.busy ? View.VISIBLE : View.GONE);
+        boolean savingOrder = state.busy && state.orderTotal > 0;
+        orderProgress.setVisibility(savingOrder ? View.VISIBLE : View.GONE);
+        if (savingOrder) {
+            orderProgress.setMax(state.orderTotal);
+            orderProgress.setProgress(state.orderDone, true);
+        }
+        progress.setVisibility(state.busy && !savingOrder ? View.VISIBLE : View.GONE);
         stop.setVisibility(state.busy && state.canCancel ? View.VISIBLE : View.GONE);
         if (!statusText.getText().toString().equals(state.message)) statusText.setText(state.message);
     }
@@ -450,22 +554,28 @@ public final class MainActivity extends Activity {
         add(detailContent, label(data.tags().hasCover() ? "Встроенная обложка" : "Встроенной обложки нет", 16,
                 R.color.text, true), 0, 10, 0);
         image(data.tags().preview(), "Встроенная обложка", 148);
-        action("Выбрать JPEG или PNG", !data.tags().hasCover(), this::pickImage);
-        action("Найти обложку", false, state::searchCovers);
-        action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
         if (state.queued != null) {
-            add(detailContent, label("В очереди", 17, R.color.accent, true), 12, 8, 0);
-            image(state.queued.preview(), "Обложка в очереди", 148);
+            Documents.Artwork pending = state.queued.artwork();
+            add(detailContent, label("Новая обложка", 17, R.color.accent, true), 8, 8, 0);
+            image(state.queued.preview(), "Предпросмотр новой обложки", 148);
+            String format = "image/png".equals(pending.mime()) ? "PNG" : "JPEG";
+            add(detailContent, label(pending.width() + " × " + pending.height() + " · " + format, 13,
+                    R.color.muted, false), 0, 6, 0);
             boolean stale = !state.queued.artwork().signature().equals(data.tags().signature());
             if (stale) {
                 add(detailContent, label("Файл изменился. Выберите обложку заново.", 14, R.color.muted, false), 0, 8, 0);
             } else if (data.row().track.writable()) {
-                action("Вшить обложку", true, () -> confirmBatch(data.row()));
+                action(data.tags().hasCover() ? "Заменить обложку" : "Вшить обложку", true,
+                        () -> confirmCoverWrite(data));
             } else {
                 action("Сохранить копию с обложкой", true, this::export);
             }
             action("Убрать из очереди", false, () -> state.removeQueue(data.row()));
         }
+        action("Выбрать изображение", state.queued == null, this::chooseImageSource);
+        action("Найти обложку", false, state::searchCovers);
+        action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
+        showBackupAction(data);
         if (!state.candidates.isEmpty()) {
             add(detailContent, label("Варианты из MusicBrainz", 17, R.color.text, true), 14, 8, 0);
             for (CoverSearch.Candidate candidate : state.candidates) {
@@ -474,7 +584,7 @@ public final class MainActivity extends Activity {
                         + (edition.country().isEmpty() ? "" : " · " + edition.country());
                 add(detailContent, label(release, 15, R.color.text, false), 8, 8, 0);
                 image(candidate.preview(), "Обложка издания «" + edition.name() + "»", 116);
-                action("В очередь", false, () -> confirmReplacement(() -> state.chooseCover(null, candidate)));
+                action("В очередь", false, () -> state.chooseCover(null, candidate));
             }
         }
     }
@@ -576,10 +686,11 @@ public final class MainActivity extends Activity {
         else confirm("Закрыть черновик?", "Несохранённые правки тегов будут сброшены.", "Продолжить", action);
     }
 
-    private void confirmReplacement(Runnable action) {
-        if (state.detail != null && state.detail.tags().hasCover()) {
-            confirm("Заменить встроенную обложку?", "Новая картинка будет добавлена в очередь.", "В очередь", action);
-        } else action.run();
+    private void confirmCoverWrite(Workspace.Detail data) {
+        boolean replace = data.tags().hasCover();
+        confirm(replace ? "Заменить встроенную обложку?" : "Вшить обложку?",
+                "Новая обложка будет записана в трек «" + data.row().track.name() + "» с прежним временем изменения.",
+                replace ? "Заменить" : "Вшить", () -> state.applyQueue(data.row()));
     }
 
     private void confirm(String title, String message, String positive, Runnable action) {
@@ -617,7 +728,34 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void pickImage() {
+    private void chooseImageSource() {
+        new AlertDialog.Builder(this).setTitle("Выбрать изображение")
+                .setItems(new String[]{"Из галереи", "Из файлов"}, (dialog, source) -> pickImage(source == 0))
+                .setNegativeButton("Отмена", null).show();
+    }
+
+    private void pickImage(boolean gallery) {
+        if (state.detail == null || state.busy) return;
+        state.imageTarget = state.detail.row().track.uri();
+        hideKeyboard();
+        if (gallery) {
+            if (Build.VERSION.SDK_INT >= 33 || (Build.VERSION.SDK_INT >= 30
+                    && SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2)) {
+                try {
+                    startActivityForResult(new Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*"), ARTWORK);
+                    return;
+                } catch (ActivityNotFoundException unavailable) {
+                    // This device can still provide an image through the standard content picker.
+                }
+            }
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*")
+                        .addCategory(Intent.CATEGORY_OPENABLE), ARTWORK);
+                return;
+            } catch (ActivityNotFoundException unavailable) {
+                // Fall through to the document picker.
+            }
+        }
         launchPicker(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), ARTWORK);
     }
 
@@ -662,15 +800,24 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (request == ARTWORK) {
+            Uri target = state.imageTarget;
+            state.imageTarget = null;
+            if (result != RESULT_OK || data == null || data.getData() == null) return;
+            if (state.detail == null || !state.detail.row().track.uri().equals(target)) {
+                state.setMessage("Откройте нужный трек и выберите изображение заново.");
+            } else {
+                state.chooseCover(data.getData(), null);
+            }
+            return;
+        }
         if (result != RESULT_OK || data == null) return;
         Uri uri = data.getData();
-        if ((request == ARTWORK || request == EXPORT) && state.detail == null) {
+        if (request == EXPORT && state.detail == null) {
             state.setMessage("Откройте трек повторно и продолжите операцию.");
             return;
         }
-        if (request == ARTWORK && uri != null) {
-            confirmReplacement(() -> state.chooseCover(uri, null));
-        } else if (request == EXPORT && uri != null) {
+        if (request == EXPORT && uri != null) {
             state.save(uri, state.queued != null);
         } else if (request == FOLDER && uri != null) {
             persist(uri, data.getFlags());
@@ -703,10 +850,22 @@ public final class MainActivity extends Activity {
         render();
     }
 
+    private void navigateBack() {
+        if (state.orderPreview == null) {
+            showLibrary();
+        } else if (!state.busy && draggedTrack == null) {
+            if (state.orderChanged()) {
+                confirm("Отменить перестановку?", "Черновик порядка будет сброшен.", "Сбросить", state::closeOrder);
+            } else {
+                state.closeOrder();
+            }
+        }
+    }
+
     @Override
     @SuppressLint("GestureBackNavigation") // API 33+ uses OnBackInvokedDispatcher above.
     public void onBackPressed() {
-        if (Build.VERSION.SDK_INT < 33 && !split && state.showDetail) showLibrary();
+        if (Build.VERSION.SDK_INT < 33 && (state.orderPreview != null || (!split && state.showDetail))) navigateBack();
         else super.onBackPressed();
     }
 
@@ -802,13 +961,14 @@ public final class MainActivity extends Activity {
         @Override
         public View getView(int position, View recycled, ViewGroup parent) {
             TrackTile tile = recycled instanceof TrackTile old ? old : new TrackTile();
-            tile.bind(getItem(position));
+            tile.bind(getItem(position), position);
             return tile;
         }
     }
 
     private final class TrackTile extends LinearLayout {
-        private final TextView title, subtitle, coverStatus;
+        private final TextView title, subtitle, coverStatus, dragHandle;
+        private Workspace.Row boundRow;
 
         TrackTile() {
             super(MainActivity.this);
@@ -818,26 +978,60 @@ public final class MainActivity extends Activity {
             title = label("", 16, R.color.text, true);
             title.setMaxLines(2);
             title.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout titleLine = line();
+            titleLine.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1));
+            dragHandle = label("≡", 23, R.color.accent, true);
+            dragHandle.setGravity(Gravity.END);
+            dragHandle.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            titleLine.addView(dragHandle, new LinearLayout.LayoutParams(dp(32), WRAP));
             subtitle = label("", 13, R.color.muted, false);
             subtitle.setMaxLines(1);
             subtitle.setEllipsize(TextUtils.TruncateAt.END);
             coverStatus = label("", 12, R.color.accent, false);
-            addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
+            addView(titleLine, new LinearLayout.LayoutParams(MATCH, WRAP));
             addView(subtitle, new LinearLayout.LayoutParams(MATCH, WRAP));
             addView(coverStatus, new LinearLayout.LayoutParams(MATCH, WRAP));
+            setAccessibilityDelegate(new AccessibilityDelegate() {
+                private final int up = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.getId();
+                private final int down = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.getId();
+
+                @Override public void onInitializeAccessibilityNodeInfo(View view, AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(view, info);
+                    if (state.orderPreview == null || state.busy) return;
+                    int position = state.orderPreview.indexOf(boundRow);
+                    if (position > 0) info.addAction(new AccessibilityNodeInfo.AccessibilityAction(up, "Переместить выше"));
+                    if (position >= 0 && position + 1 < state.orderPreview.size()) {
+                        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(down, "Переместить ниже"));
+                    }
+                }
+
+                @Override public boolean performAccessibilityAction(View view, int action, Bundle args) {
+                    if (state.orderPreview != null && !state.busy && (action == up || action == down)) {
+                        int position = state.orderPreview.indexOf(boundRow);
+                        state.moveTrack(boundRow, position + (action == up ? -1 : 1));
+                        return true;
+                    }
+                    return super.performAccessibilityAction(view, action, args);
+                }
+            });
         }
 
-        void bind(Workspace.Row row) {
+        void bind(Workspace.Row row, int position) {
+            boundRow = row;
+            boolean editing = state.orderPreview != null;
             String titleText = row.tags == null ? "" : row.tags.fields().optString("title");
             String artist = row.tags == null ? "" : row.tags.fields().optString("artist");
             String extension = row.track.name().substring(row.track.name().lastIndexOf('.') + 1).toUpperCase(Locale.ROOT);
-            title.setText(titleText.isEmpty() ? row.track.name() : titleText);
+            String name = titleText.isEmpty() ? row.track.name() : titleText;
+            title.setText(editing ? (position + 1) + ". " + name : name);
             subtitle.setText(artist.isEmpty() ? extension : artist + " · " + extension);
             coverStatus.setText(row.error != null ? "Ошибка" : state.cover(row) != null ? "В очереди"
                     : row.tags == null ? "Ожидает проверки" : row.tags.hasCover() ? "С обложкой"
                     : row.noCandidate ? "Обложка не найдена" : "Без обложки");
-            setBackgroundColor(state.detail != null && state.detail.row() == row ? color(R.color.surface)
-                    : color(R.color.background));
+            dragHandle.setVisibility(editing ? View.VISIBLE : View.GONE);
+            coverStatus.setVisibility(editing ? View.GONE : View.VISIBLE);
+            setBackgroundColor(draggedTrack == row || (!editing && state.detail != null && state.detail.row() == row)
+                    ? color(R.color.surface) : color(R.color.background));
         }
     }
 }

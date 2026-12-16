@@ -230,6 +230,32 @@ def timestamp_blocked(reader, writer, local_access):
     return 'DATE_BLOCKED'
 
 
+def order_timestamp(reader, writer, expected, target, local_access):
+    check_signature(reader, expected)
+    original = os.fstat(reader)
+    destination = os.fstat(writer)
+    if not os.path.samestat(original, destination):
+        if local_access is None:
+            raise ValueError('Хранилище открыло для записи другой файл.')
+        shared_document_path(reader, writer)
+        if (original.st_size, original.st_mtime_ns) != (destination.st_size, destination.st_mtime_ns):
+            raise ValueError('Хранилище открыло для записи другую версию файла.')
+    times = (original.st_atime_ns, original.st_mtime_ns)
+    set_times = timestamp_setter(reader, writer, times, local_access)
+    if set_times is None:
+        return timestamp_blocked(reader, writer, local_access)
+    if target != times[1]:
+        try:
+            set_times((times[0], target))
+            os.fsync(writer)
+            if os.fstat(reader).st_mtime_ns != target:
+                raise OSError('Новое время изменения не прошло проверку.')
+        except OSError:
+            set_times(times)
+            raise
+    return 'UPDATED'
+
+
 def write_with_times(descriptor, staged, set_times, times):
     write_contents(descriptor, staged)
     set_times(times)

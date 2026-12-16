@@ -75,6 +75,7 @@ final class Workspace {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final Documents files;
+    private final TrackOrder trackOrder;
     private final CoverSearch catalog = new CoverSearch();
     private final SharedPreferences preferences;
     private final SharedPreferences coverVerdicts;
@@ -83,6 +84,7 @@ final class Workspace {
     Uri folder;
     List<Uri> pickedFiles = new ArrayList<>();
     Uri reopen;
+    Uri imageTarget;
     Detail detail;
     Queued queued;
     Documents.BackupStats backupInfo;
@@ -99,9 +101,12 @@ final class Workspace {
     boolean showDetail;
     int listIndex;
     int listOffset;
+    List<Row> orderPreview;
+    int orderDone, orderTotal;
 
     Workspace(Context context) {
         files = new Documents(context);
+        trackOrder = new TrackOrder(files, context.getFilesDir());
         preferences = context.getSharedPreferences("workspace", Context.MODE_PRIVATE);
         coverVerdicts = context.getSharedPreferences("cover_verdicts", Context.MODE_PRIVATE);
         String tree = preferences.getString("folder", "");
@@ -148,6 +153,7 @@ final class Workspace {
         Uri selectedFolder = folder;
         List<Uri> selectedFiles = pickedFiles;
         submit("Читаем папку…", true, () -> {
+            String recovery = trackOrder.recover();
             List<Documents.Track> source = selectedFolder == null
                     ? files.fromFiles(selectedFiles, cancelled::get) : files.fromTree(selectedFolder, cancelled::get);
             var incoming = new ArrayList<Row>(source.size());
@@ -177,9 +183,12 @@ final class Workspace {
                 }
             }
             if (!batch.isEmpty()) reportScan(batch, done, incoming.size());
-            return done;
-        }, done -> {
-            message = cancelled.get() ? "Сканирование остановлено · проверено " + done + " из " + rows.size()
+            return new ScanSummary(done, recovery);
+        }, scan -> {
+            reorder();
+            listRevision++;
+            message = !scan.recovery().isEmpty() ? scan.recovery()
+                    : cancelled.get() ? "Сканирование остановлено · проверено " + scan.done() + " из " + rows.size()
                     : rows.isEmpty() ? "Аудиофайлы поддерживаемых форматов не найдены."
                     : failures() == 0 ? "" : "Не удалось прочитать: " + failures();
             if (reopen != null) {
@@ -271,6 +280,111 @@ final class Workspace {
                 .thenComparing(row -> row.track.name(), String.CASE_INSENSITIVE_ORDER));
     }
 
+    private record ScanSummary(int done, String recovery) {}
+
+    void startOrder() {
+        if (busy || orderPreview != null || rows.size() < 2 || filter != 0 || !search.trim().isEmpty()) return;
+        orderPreview = new ArrayList<>(rows);
+        showDetail = false;
+        listRevision++;
+        setMessage("");
+    }
+
+    void moveTrack(Row row, int position) {
+        if (busy || orderPreview == null || position < 0 || position >= orderPreview.size()) return;
+        int from = orderPreview.indexOf(row);
+        if (from < 0 || from == position) return;
+        orderPreview.remove(from);
+        orderPreview.add(position, row);
+        listRevision++;
+        notifyChange();
+    }
+
+    boolean orderChanged() { return orderPreview != null && !orderPreview.equals(rows); }
+
+    void closeOrder() {
+        if (busy || orderPreview == null) return;
+        orderPreview = null;
+        listRevision++;
+        setMessage("");
+    }
+
+    void applyOrder() {
+        if (busy || !orderChanged()) return;
+        int first = 0, last = rows.size() - 1;
+        while (orderPreview.get(first) == rows.get(first)) first++;
+        while (orderPreview.get(last) == rows.get(last)) last--;
+        long[] original = new long[rows.size()];
+        for (int i = 0; i < original.length; i++) original[i] = rows.get(i).modified;
+        long[] dates = TrackOrder.dates(original, first, last);
+        while (first > 0 && dates[first - 1] != original[first - 1]) first--;
+        var changes = new ArrayList<TrackOrder.Item>();
+        var anchors = new ArrayList<TrackOrder.Item>();
+        for (int i = Math.max(0, first - 1); i <= Math.min(last + 1, rows.size() - 1); i++) {
+            Row row = orderPreview.get(i);
+            Documents.Tags slot = dates[i] == original[i] ? rows.get(i).tags : null;
+            var item = new TrackOrder.Item(row.track, row.modified,
+                    row.tags == null ? null : row.tags.signature(), dates[i], slot == null ? null : slot.signature());
+            (row.modified != dates[i] ? changes : anchors).add(item);
+        }
+        orderDone = 0;
+        orderTotal = changes.size() * 2;
+        submit("Проверяем доступ к трекам…", false, () -> {
+            long[] lastUpdate = {0};
+            return trackOrder.apply(changes, anchors, (writing, done, total) -> {
+                long now = SystemClock.elapsedRealtime();
+                if (done == 0 || done == total || now - lastUpdate[0] >= 100) {
+                    lastUpdate[0] = now;
+                    ui.post(() -> {
+                        orderDone = (writing ? total : 0) + done;
+                        setMessage((writing ? "Обновляем время" : "Проверяем доступ") + " · " + done + " из " + total
+                                + " · " + (int) (orderDone * 100L / orderTotal) + "%");
+                    });
+                }
+            });
+        }, result -> {
+            refreshOrderStamps(result.refreshed());
+            orderTotal = 0;
+            if (result.applied()) {
+                // Equal dates can still exist outside the affected range.
+                rows.clear();
+                rows.addAll(orderPreview);
+                reorder();
+                orderPreview = null;
+            }
+            if (result.needsAccess()) storageNotice = new StorageRequest(this::applyOrder, false);
+            listRevision++;
+            message = result.message();
+        });
+    }
+
+    private void refreshOrderStamps(Map<Uri, TrackOrder.Refresh> refreshed) {
+        if (refreshed.isEmpty()) return;
+        var verdicts = coverVerdicts.edit();
+        boolean queueChanged = false;
+        for (var entry : refreshed.entrySet()) {
+            Row row = byUri.get(entry.getKey());
+            TrackOrder.Refresh stamp = entry.getValue();
+            row.modified = stamp.millis();
+            if (row.tags != null) row.tags = withStamp(row.tags, stamp);
+            queueChanged |= advanceQueue(row, stamp.previous(), stamp.signature());
+            if (stamp.previous().equals(coverVerdicts.getString(row.key, ""))) {
+                verdicts.putString(row.key, stamp.signature());
+            }
+            if (detail != null && detail.row() == row) {
+                detail = new Detail(row, withStamp(detail.tags(), stamp), detail.backup(), detail.readFailure());
+                detailRevision++;
+            }
+        }
+        if (queueChanged) saveQueue();
+        verdicts.apply();
+    }
+
+    private static Documents.Tags withStamp(Documents.Tags tags, TrackOrder.Refresh stamp) {
+        return new Documents.Tags(tags.fields(), tags.duration(), tags.hasCover(), stamp.signature(),
+                stamp.millis(), tags.preview());
+    }
+
     void clean() {
         JSONObject snapshot = fieldsCopy(draft);
         submit("Проверяем текст тегов…", false, () -> files.clean(snapshot), result -> {
@@ -295,7 +409,9 @@ final class Workspace {
             return new Saved(result, result == Documents.Save.UPDATED ? readDetail(selected.row()) : null);
         }, saved -> {
             if (saved.refreshed() != null) {
-                advanceQueue(selected.row(), selected.tags().signature(), saved.refreshed().tags().signature());
+                if (advanceQueue(selected.row(), selected.tags().signature(), saved.refreshed().tags().signature())) {
+                    saveQueue();
+                }
                 detail = saved.refreshed();
                 setDraftFromTags();
             }
@@ -406,7 +522,12 @@ final class Workspace {
         submit("Подготавливаем обложку…", false, () -> {
             Documents.Artwork artwork = candidate == null ? files.queue(image, signature)
                     : files.queue(catalog.artwork(candidate), signature);
-            return new Queued(artwork, Documents.preview(artwork.file(), 512));
+            Bitmap preview = Documents.preview(artwork.file(), 512);
+            if (preview == null) {
+                artwork.file().delete();
+                throw new IllegalArgumentException("Не удалось открыть предпросмотр обложки.");
+            }
+            return new Queued(artwork, preview);
         }, item -> {
             Documents.Artwork previous = queue.put(key(selected.row()), item.artwork());
             saveQueue();
@@ -416,17 +537,17 @@ final class Workspace {
             coverVerdicts.edit().remove(selected.row().key).apply();
             listRevision++;
             detailRevision++;
-            message = "Обложка добавлена в очередь.";
+            message = "Обложка готова к записи.";
         });
     }
 
-    private void advanceQueue(Row row, String oldSignature, String newSignature) {
+    private boolean advanceQueue(Row row, String oldSignature, String newSignature) {
         Documents.Artwork old = cover(row);
-        if (old == null || !old.signature().equals(oldSignature)) return;
+        if (old == null || !old.signature().equals(oldSignature)) return false;
         var next = new Documents.Artwork(old.file(), old.mime(), old.width(), old.height(), newSignature);
         queue.put(key(row), next);
-        if (queued != null) queued = new Queued(next, queued.preview());
-        saveQueue();
+        if (queued != null && queued.artwork().equals(old)) queued = new Queued(next, queued.preview());
+        return true;
     }
 
     void removeQueue(Row row) {

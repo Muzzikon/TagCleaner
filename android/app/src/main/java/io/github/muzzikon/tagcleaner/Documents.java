@@ -162,8 +162,30 @@ final class Documents {
     }
 
     Artwork queue(Uri uri, String signature) throws IOException {
+        if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
+            throw new IOException("Откройте картинку через галерею или системный выбор файлов.");
+        }
+        byte[] image;
         try (InputStream source = resolver.openInputStream(uri)) {
-            return queue(readLimited(source, IMAGE_LIMIT), signature);
+            image = readLimited(source, IMAGE_LIMIT, "Для обложки выберите картинку до 16 МиБ.");
+        }
+        makeDirectory(artwork);
+        CoverImage.Decoded decoded = CoverImage.decode(image);
+        Bitmap bitmap = decoded.bitmap();
+        File file = null;
+        boolean saved = false;
+        try {
+            file = File.createTempFile("cover-", ".image", artwork);
+            try (var out = new FileOutputStream(file)) {
+                if (!bitmap.compress(decoded.format(), 92, out)) throw new IOException("Не удалось подготовить обложку.");
+                out.getFD().sync();
+            }
+            if (file.length() > IMAGE_LIMIT) throw new IOException("Обложка превышает допустимый размер 16 МиБ.");
+            saved = true;
+            return new Artwork(file, decoded.mime(), bitmap.getWidth(), bitmap.getHeight(), signature);
+        } finally {
+            bitmap.recycle();
+            if (!saved && file != null) file.delete();
         }
     }
 
@@ -235,6 +257,14 @@ final class Documents {
     String signature(Track track) throws Exception {
         try (ParcelFileDescriptor descriptor = open(track.uri(), "r")) {
             return python().callAttr("describe", descriptor.getFd()).toString();
+        }
+    }
+
+    Save orderTimestamp(Track track, String expected, long targetNanos) throws Exception {
+        try (ParcelFileDescriptor reader = open(track.uri(), "r");
+             ParcelFileDescriptor writer = open(track.uri(), "rw")) {
+            return Save.valueOf(python().callAttr("order_timestamp", reader.getFd(), writer.getFd(),
+                    expected, targetNanos, localDateAccess(track.uri())).toString());
         }
     }
 
@@ -324,13 +354,17 @@ final class Documents {
     }
 
     static byte[] readLimited(InputStream input, int limit) throws IOException {
+        return readLimited(input, limit, "Превышен допустимый размер файла.");
+    }
+
+    private static byte[] readLimited(InputStream input, int limit, String sizeError) throws IOException {
         if (input == null) throw new IOException("Хранилище не открыло файл.");
         var output = new ByteArrayOutputStream();
         byte[] buffer = new byte[32 * 1024];
         int count;
         while ((count = input.read(buffer)) != -1) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-            if (count > limit - output.size()) throw new IOException("Превышен допустимый размер файла.");
+            if (count > limit - output.size()) throw new IOException(sizeError);
             output.write(buffer, 0, count);
         }
         return output.toByteArray();

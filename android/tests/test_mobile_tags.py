@@ -172,6 +172,31 @@ class MobileTags(unittest.TestCase):
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
 
+    def test_reorder_changes_only_filesystem_time(self):
+        target = self.modified + 60_000_000_000
+        with (self.audio.open('rb') as reader, self.audio.open('r+b') as writer,
+              patch.object(mobile, 'restore_times', side_effect=lambda _, times: os.utime(self.audio, ns=times))):
+            descriptor = reader.fileno()
+            self.assertEqual(mobile.order_timestamp(descriptor, writer.fileno(), mobile.describe(descriptor),
+                                                   target, None), 'UPDATED')
+        self.assertEqual(self.audio.stat().st_mtime_ns, target)
+        self.assertEqual(self.audio.read_bytes(), self.original)
+
+    def test_reorder_restores_original_time_after_timestamp_write_fails(self):
+        target = self.modified + 60_000_000_000
+
+        def partial_write(_, times):
+            os.utime(self.audio, ns=times)
+            if times[1] == target:
+                raise OSError('simulated verification failure')
+
+        with (self.audio.open('r+b') as audio, patch.object(mobile, 'restore_times', side_effect=partial_write),
+              self.assertRaisesRegex(OSError, 'simulated verification failure')):
+            descriptor = audio.fileno()
+            mobile.order_timestamp(descriptor, descriptor, mobile.describe(descriptor), target, None)
+        self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
+        self.assertEqual(self.audio.read_bytes(), self.original)
+
     def test_export_preserves_original_time(self):
         copy = self.root / 'copy.wav'
         with (patch.object(mobile, 'restore_times', side_effect=lambda _, times: os.utime(copy, ns=times)),
