@@ -117,11 +117,16 @@ final class TrackOrder {
             seen.clear();
             for (Item item : anchors) checkSnapshot(item, seen);
             for (Change change : prepared) {
-                Refresh confirmed = refreshed.get(change.track().uri());
-                if (!confirmed.signature().equals(stamp(change.track()).signature())) {
+                Stamp settled = stamp(change.track());
+                // Closing a writable document can trigger a provider refresh, which can change ctime.
+                // The saved order is defined by the exact mtime on the original file.
+                if (!change.original().sameFile(settled) || settled.nanos() != change.target()) {
                     current = change.track().name();
                     throw new IOException("Файл изменился после записи.");
                 }
+                Refresh confirmed = refreshed.get(change.track().uri());
+                refreshed.put(change.track().uri(),
+                        new Refresh(confirmed.previous(), settled.signature(), settled.millis()));
             }
             journal.delete();
             progress.report(true, prepared.size(), prepared.size());
