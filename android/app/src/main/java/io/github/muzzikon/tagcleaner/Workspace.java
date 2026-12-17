@@ -59,7 +59,7 @@ final class Workspace {
     }
 
     record Detail(Row row, Documents.Tags tags, boolean backup, String readFailure) {}
-    record Queued(Documents.Artwork artwork, Bitmap preview) {}
+    record PreparedCover(Documents.Artwork artwork, Bitmap preview) {}
     record StorageRequest(Runnable retry, boolean copy) {}
     private record Opened(Detail detail, Bitmap queuedPreview) {}
     private record Saved(Documents.Save result, Detail refreshed) {}
@@ -86,7 +86,7 @@ final class Workspace {
     Uri reopen;
     Uri imageTarget;
     Detail detail;
-    Queued queued;
+    PreparedCover queued, coverPreview;
     Documents.BackupStats backupInfo;
     StorageRequest storageNotice, storageSettings;
     List<ReleaseCatalog.Cover> candidates = new ArrayList<>();
@@ -246,7 +246,7 @@ final class Workspace {
             return new Opened(data, preview);
         }, result -> {
             detail = result.detail();
-            if (cover != null) queued = new Queued(cover, result.queuedPreview());
+            if (cover != null) queued = new PreparedCover(cover, result.queuedPreview());
             setDraftFromTags();
             message = "";
         });
@@ -486,6 +486,7 @@ final class Workspace {
     }
 
     private void resetCatalog() {
+        discardCoverPreview();
         releases = new ArrayList<>();
         candidates = new ArrayList<>();
         chosenEdition = null;
@@ -540,7 +541,7 @@ final class Workspace {
     void searchCovers(ReleaseCatalog.Query query, ReleaseCatalog.Edition selected) {
         if (detail == null || busy) return;
         Row row = detail.row();
-        submit("Ищем обложки в MusicBrainz…", true,
+        submit(selected == null ? "Ищем обложки в трёх каталогах…" : "Ищем обложку издания…", true,
                 () -> catalog.covers(query, selected, cancelled::get), result -> {
                     if (cancelled.get()) {
                         message = "Поиск остановлен.";
@@ -560,7 +561,7 @@ final class Workspace {
                         update.apply();
                     }
                     String empty = selected == null ? "Подходящие обложки не найдены."
-                            : "В Cover Art Archive нет обложки этого издания.";
+                            : "Обложка этого издания не найдена в каталоге.";
                     String found = candidates.isEmpty() ? empty : "Выберите обложку для предпросмотра.";
                     message = result.warning().isEmpty() ? found
                             : candidates.isEmpty() ? result.warning() : found + "\n" + result.warning();
@@ -571,17 +572,45 @@ final class Workspace {
 
     void chooseCover(Uri image, ReleaseCatalog.Cover candidate) {
         if (detail == null || busy) return;
+        discardCoverPreview();
         Detail selected = detail;
         String signature = selected.tags().signature();
         submit("Подготавливаем обложку…", false, () -> {
-            Documents.Artwork artwork = candidate == null ? files.queue(image, signature)
-                    : files.queue(catalog.artwork(candidate), signature);
+            Documents.Artwork artwork = candidate == null ? files.prepareArtwork(image, signature)
+                    : files.prepareArtwork(catalog.artwork(candidate), signature);
             Bitmap preview = Documents.preview(artwork.file(), 512);
             if (preview == null) {
                 artwork.file().delete();
                 throw new IllegalArgumentException("Не удалось открыть предпросмотр обложки.");
             }
-            return new Queued(artwork, preview);
+            return new PreparedCover(artwork, preview);
+        }, item -> {
+            if (cancelled.get() || detail != selected) {
+                item.artwork().file().delete();
+                return;
+            }
+            coverPreview = item;
+            message = "";
+        });
+    }
+
+    void discardCoverPreview() {
+        if (coverPreview == null) return;
+        coverPreview.artwork().file().delete();
+        coverPreview = null;
+    }
+
+    void queueCoverPreview() {
+        if (detail == null || busy || coverPreview == null) return;
+        Detail selected = detail;
+        PreparedCover preview = coverPreview;
+        coverPreview = null;
+        submit("Добавляем обложку в очередь…", false, () -> {
+            try {
+                return new PreparedCover(files.queueArtwork(preview.artwork()), preview.preview());
+            } finally {
+                preview.artwork().file().delete();
+            }
         }, item -> {
             Documents.Artwork previous = queue.put(key(selected.row()), item.artwork());
             saveQueue();
@@ -591,7 +620,7 @@ final class Workspace {
             coverVerdicts.edit().remove(selected.row().key).apply();
             listRevision++;
             detailRevision++;
-            message = "Обложка готова к записи.";
+            message = "Обложка добавлена в очередь.";
         });
     }
 
@@ -600,7 +629,7 @@ final class Workspace {
         if (old == null || !old.signature().equals(oldSignature)) return false;
         var next = new Documents.Artwork(old.file(), old.mime(), old.width(), old.height(), newSignature);
         queue.put(key(row), next);
-        if (queued != null && queued.artwork().equals(old)) queued = new Queued(next, queued.preview());
+        if (queued != null && queued.artwork().equals(old)) queued = new PreparedCover(next, queued.preview());
         return true;
     }
 
@@ -732,6 +761,7 @@ final class Workspace {
     void close() {
         cancelled.set(true);
         listener = null;
+        discardCoverPreview();
     }
 
     private <T> void submit(String progress, boolean canCancel, Task<T> task, Consumer<T> success) {

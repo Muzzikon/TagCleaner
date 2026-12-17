@@ -14,11 +14,15 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
@@ -26,16 +30,19 @@ final class ReleaseCatalog {
     private static final String BRAINZ = "https://musicbrainz.org/ws/2/";
     private static final String APPLE = "https://itunes.apple.com/";
     private static final String ARCHIVE = "https://coverartarchive.org/";
-    private static final String USER_AGENT = "TagCleanerAndroid/1.2 (https://github.com/Muzzikon/TagCleaner)";
+    private static final String DEEZER = "https://api.deezer.com/";
+    private static final String USER_AGENT = "TagCleanerAndroid/1.3.1 (https://github.com/Muzzikon/TagCleaner)";
     private static final int JSON_LIMIT = 4 * 1024 * 1024;
+    private static final int COVERS_PER_PROVIDER = 3;
     private static final Pattern MBID = Pattern.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
-    private static final Pattern APPLE_ID = Pattern.compile("[1-9][0-9]{0,17}");
+    private static final Pattern STORE_ID = Pattern.compile("[1-9][0-9]{0,17}");
+    private static final Pattern APPLE_ART_SIZE = Pattern.compile("/\\d+x\\d+bb\\.");
     private static final Pattern REMIXER = Pattern.compile("[\\[(]([^()\\[\\]]+)\\s+remix[\\])]", Pattern.CASE_INSENSITIVE);
     private static final Pattern NON_WORD = Pattern.compile("[^\\p{L}\\p{M}\\p{N}]+");
     private static final Pattern ARTIST_JOIN = Pattern.compile("(?i)\\s*(?:&|,|;|\\s+and\\s+|\\s+with\\s+|\\s+feat\\.?\\s+)\\s*");
 
     enum Provider {
-        BRAINZ("MusicBrainz"), APPLE("Apple Music");
+        BRAINZ("MusicBrainz"), APPLE("Apple Music"), DEEZER("Deezer");
 
         final String label;
         Provider(String label) { this.label = label; }
@@ -45,15 +52,21 @@ final class ReleaseCatalog {
     record Edition(Provider provider, String id, String trackId, String name, String date, String country, String format,
                    String trackTitle, String artist, long length, String group, boolean official) {}
     record Choice(Edition edition, Map<String, String> tags, String barcode) {}
-    record Cover(Edition edition, boolean group, Bitmap preview) {}
+    record Cover(Edition edition, boolean group, String address, Bitmap preview, int width, int height) {
+        String source() {
+            if (edition.provider() != Provider.BRAINZ) return edition.provider().label;
+            return group ? "Cover Art Archive · группа релизов" : "Cover Art Archive";
+        }
+    }
     record Result<T>(List<T> items, String warning) {}
+    private record CoverLinks(Edition edition, String[] addresses) {}
 
     private long lastBrainzRequest = -1000;
 
     Result<Edition> releases(Query query, BooleanSupplier cancelled) {
         var matches = new ArrayList<Edition>();
         var failures = new ArrayList<String>();
-        for (Provider provider : Provider.values()) {
+        for (Provider provider : new Provider[]{Provider.BRAINZ, Provider.APPLE}) {
             if (cancelled.getAsBoolean()) break;
             try {
                 List<Edition> found = provider == Provider.BRAINZ ? brainz(query, cancelled) : apple(query, cancelled);
@@ -101,27 +114,38 @@ final class ReleaseCatalog {
     }
 
     private List<Edition> apple(Query query, BooleanSupplier cancelled) throws Exception {
+        var result = new ArrayList<Edition>();
+        for (CoverLinks match : appleTracks(query, cancelled)) result.add(match.edition());
+        return result;
+    }
+
+    private List<CoverLinks> appleTracks(Query query, BooleanSupplier cancelled) throws Exception {
         if (cancelled.getAsBoolean()) return new ArrayList<>();
         String term = lookupArtist(query) + " " + query.title();
         JSONObject data = json(APPLE + "search?media=music&entity=song&country=US&limit=60&term=" + encode(term));
-        var found = new LinkedHashMap<String, Edition>();
+        var found = new LinkedHashMap<String, CoverLinks>();
         for (JSONObject track : objects(data.optJSONArray("results"))) {
             String id = value(track, "collectionId"), song = value(track, "trackId");
             String title = value(track, "trackName"), artist = value(track, "artistName");
             String name = value(track, "collectionName");
-            if (!"song".equals(value(track, "kind")) || !APPLE_ID.matcher(id).matches()
-                    || !APPLE_ID.matcher(song).matches() || !matches(query, title, artist) || !editionMatches(query, name)) continue;
+            if (!"song".equals(value(track, "kind")) || !STORE_ID.matcher(id).matches()
+                    || !STORE_ID.matcher(song).matches() || !matches(query, title, artist) || !editionMatches(query, name)) continue;
             // Apple song dates can refer to an older single. Resolve the collection when selected.
-            found.putIfAbsent(id + "/" + song, new Edition(Provider.APPLE, id, song, name, "", "US", "",
-                    title, artist, track.optLong("trackTimeMillis"), "", true));
+            var edition = new Edition(Provider.APPLE, id, song, name, "", "US", "",
+                    title, artist, track.optLong("trackTimeMillis"), "", true);
+            found.putIfAbsent(id + "/" + song, new CoverLinks(edition, appleArtwork(track)));
         }
         var result = new ArrayList<>(found.values());
-        result.sort(priority(query));
+        result.sort(Comparator.comparing(CoverLinks::edition, priority(query)));
         return result;
     }
 
     Choice resolve(Edition edition, BooleanSupplier cancelled) throws Exception {
-        return edition.provider() == Provider.BRAINZ ? brainzChoice(edition, cancelled) : appleChoice(edition);
+        return switch (edition.provider()) {
+            case BRAINZ -> brainzChoice(edition, cancelled);
+            case APPLE -> appleChoice(edition);
+            case DEEZER -> throw new IOException("Deezer используется для поиска обложек.");
+        };
     }
 
     private Choice brainzChoice(Edition edition, BooleanSupplier cancelled) throws Exception {
@@ -174,50 +198,163 @@ final class ReleaseCatalog {
         return new Choice(edition, fields, barcode.matches("[0-9]{8,14}") ? barcode : "");
     }
 
-    Result<Cover> covers(Query query, Edition selected, BooleanSupplier cancelled) throws Exception {
-        List<Edition> editions = selected == null ? brainz(query, cancelled) : java.util.Collections.singletonList(selected);
+    Result<Cover> covers(Query query, Edition selected, BooleanSupplier cancelled) {
         var results = new ArrayList<Cover>();
-        var groups = new java.util.HashSet<String>();
-        String warning = "";
-        int inspected = 0;
-        for (Edition edition : editions) {
-            if (results.size() >= 5 || inspected++ >= 8 || cancelled.getAsBoolean()) break;
+        var warnings = new LinkedHashSet<String>();
+        for (Provider provider : Provider.values()) {
+            if (cancelled.getAsBoolean()) break;
+            if (selected != null && selected.provider() != provider) continue;
             try {
-                Bitmap image = preview(edition.id(), false);
-                boolean group = image == null && MBID.matcher(edition.group()).matches()
-                        && groups.add(edition.group()) && !cancelled.getAsBoolean();
-                if (group) {
-                    image = preview(edition.group(), true);
+                if (provider == Provider.BRAINZ) {
+                    List<Edition> editions = selected == null ? brainz(query, cancelled)
+                            : Collections.singletonList(selected);
+                    archiveCovers(editions, results, warnings, cancelled);
+                } else {
+                    List<CoverLinks> matches = provider == Provider.DEEZER ? deezerTracks(query)
+                            : selected == null ? appleTracks(query, cancelled) : appleAlbum(selected);
+                    storeCovers(matches, results, warnings, cancelled);
                 }
-                if (image == null) continue;
-                Bitmap candidate = image;
-                if (results.stream().anyMatch(found -> found.preview().sameAs(candidate))) image.recycle();
-                else results.add(new Cover(edition, group, image));
-            } catch (IOException error) {
-                Log.w("TagCleaner", "Cover Art Archive request failed", error);
-                warning = "Cover Art Archive вернул часть результатов или временно недоступен.";
+            } catch (Exception error) {
+                coverWarning(provider, warnings, error);
             }
         }
-        if (results.isEmpty() && warning.isEmpty() && editions.size() > 8) {
-            warning = "Проверены первые восемь изданий. Уточните название релиза для продолжения.";
-        }
-        return new Result<>(results, warning);
+        results.sort(Comparator.comparing(Cover::edition, priority(query)));
+        return new Result<>(results, String.join("\n", warnings));
     }
 
-    private Bitmap preview(String id, boolean group) throws IOException {
-        byte[] bytes = fetch(artAddress(id, group) + "front-250", 2 * 1024 * 1024);
-        return bytes == null ? null : Documents.preview(bytes, 250);
+    private void archiveCovers(List<Edition> editions, List<Cover> results, Set<String> warnings,
+                               BooleanSupplier cancelled) {
+        var groups = new HashSet<String>();
+        int first = results.size();
+        int inspected = 0;
+        for (Edition edition : editions) {
+            if (results.size() - first >= COVERS_PER_PROVIDER || inspected++ >= 6 || cancelled.getAsBoolean()) break;
+            try {
+                Cover cover = loadCover(edition, false, archiveLinks("release", edition.id()), cancelled);
+                if (cover == null && MBID.matcher(edition.group()).matches() && groups.add(edition.group())) {
+                    cover = loadCover(edition, true, archiveLinks("release-group", edition.group()), cancelled);
+                }
+                if (cover != null) addCover(results, cover);
+            } catch (IOException error) {
+                coverWarning(Provider.BRAINZ, warnings, error);
+            }
+        }
+        if (results.size() == first && editions.size() > 6 && !cancelled.getAsBoolean()) {
+            warnings.add("В Cover Art Archive проверены первые издания. Можно уточнить название релиза.");
+        }
+    }
+
+    private void storeCovers(List<CoverLinks> matches, List<Cover> results, Set<String> warnings,
+                             BooleanSupplier cancelled) {
+        int first = results.size(), inspected = 0;
+        var seen = new HashSet<String>();
+        for (CoverLinks match : matches) {
+            if (results.size() - first >= COVERS_PER_PROVIDER || inspected >= 5 || cancelled.getAsBoolean()) break;
+            if (match.addresses().length == 0 || !seen.add(match.edition().id())) continue;
+            inspected++;
+            try {
+                Cover cover = loadCover(match.edition(), false, match.addresses(), cancelled);
+                if (cover != null) addCover(results, cover);
+            } catch (IOException error) {
+                coverWarning(match.edition().provider(), warnings, error);
+            }
+        }
+    }
+
+    private static void coverWarning(Provider provider, Set<String> warnings, Exception error) {
+        String source = provider == Provider.BRAINZ ? "Cover Art Archive" : provider.label;
+        Log.w("TagCleaner", source + " artwork lookup failed", error);
+        warnings.add(source + " вернул часть результатов или временно недоступен.");
+    }
+
+    private static void addCover(List<Cover> results, Cover cover) {
+        boolean duplicate = results.stream().anyMatch(found -> found.edition().provider() == cover.edition().provider()
+                && found.width() == cover.width() && found.height() == cover.height()
+                && found.preview().sameAs(cover.preview()));
+        if (duplicate) cover.preview().recycle();
+        else results.add(cover);
+    }
+
+    private static Cover loadCover(Edition edition, boolean group, String[] addresses, BooleanSupplier cancelled)
+            throws IOException {
+        IOException failure = null;
+        for (String address : addresses) {
+            if (cancelled.getAsBoolean()) return null;
+            try {
+                byte[] bytes = fetch(address, Documents.IMAGE_LIMIT);
+                if (bytes == null) continue;
+                var preview = Documents.catalogPreview(bytes);
+                return new Cover(edition, group, address, preview.bitmap(), preview.width(), preview.height());
+            } catch (IOException error) {
+                failure = error;
+            }
+        }
+        if (failure != null) throw failure;
+        return null;
     }
 
     byte[] artwork(Cover cover) throws IOException {
-        String address = artAddress(cover.group() ? cover.edition().group() : cover.edition().id(), cover.group());
-        byte[] image = fetch(address + "front-500", Documents.IMAGE_LIMIT);
-        if (image == null) throw new IOException("Обложка больше недоступна в каталоге.");
-        return image;
+        byte[] bytes = fetch(cover.address(), Documents.IMAGE_LIMIT);
+        if (bytes == null) throw new IOException("Обложка больше недоступна в каталоге.");
+        return bytes;
     }
 
-    private static String artAddress(String id, boolean group) {
-        return ARCHIVE + (group ? "release-group/" : "release/") + id + "/";
+    private static String[] archiveLinks(String scope, String id) {
+        String base = ARCHIVE + scope + "/" + id + "/front";
+        return new String[]{base + "-1200", base + "-500"};
+    }
+
+    private List<CoverLinks> appleAlbum(Edition edition) throws Exception {
+        JSONObject data = json(APPLE + "lookup?id=" + edition.id() + "&country=US");
+        for (JSONObject album : objects(data.optJSONArray("results"))) {
+            if (edition.id().equals(value(album, "collectionId"))) {
+                return Collections.singletonList(new CoverLinks(edition, appleArtwork(album)));
+            }
+        }
+        return Collections.emptyList();
+    }
+
+    private static String[] appleArtwork(JSONObject item) {
+        String image = value(item, "artworkUrl100");
+        if (!imageHost(image, "mzstatic.com")) return new String[0];
+        if (!APPLE_ART_SIZE.matcher(image).find()) return new String[]{image};
+        return new String[]{APPLE_ART_SIZE.matcher(image).replaceFirst("/1200x1200bb."),
+                APPLE_ART_SIZE.matcher(image).replaceFirst("/600x600bb."), image};
+    }
+
+    private List<CoverLinks> deezerTracks(Query query) throws Exception {
+        String term = lookupArtist(query) + " " + query.title();
+        JSONObject data = json(DEEZER + "search?limit=30&q=" + encode(term));
+        if (data.optJSONArray("data") == null) throw new IOException("Нет ответа Deezer.");
+        var result = new ArrayList<CoverLinks>();
+        for (JSONObject track : objects(data.optJSONArray("data"))) {
+            JSONObject album = track.optJSONObject("album");
+            String albumId = value(album, "id"), trackId = value(track, "id"), name = value(album, "title");
+            String title = value(track, "title"), version = value(track, "title_version");
+            if (!version.isEmpty() && !key(title).contains(key(version))) title += " " + version;
+            String artist = value(track.optJSONObject("artist"), "name");
+            if (!STORE_ID.matcher(trackId).matches() || !STORE_ID.matcher(albumId).matches()
+                    || !matches(query, title, artist) || !editionMatches(query, name)) continue;
+            var addresses = new LinkedHashSet<String>();
+            for (String size : new String[]{"cover_xl", "cover_big", "cover_medium"}) {
+                String address = value(album, size);
+                if (imageHost(address, "dzcdn.net")) addresses.add(address);
+            }
+            var edition = new Edition(Provider.DEEZER, albumId, trackId, name, "", "", "", title, artist,
+                    track.optLong("duration") * 1000, "", true);
+            result.add(new CoverLinks(edition, addresses.toArray(new String[0])));
+        }
+        result.sort(Comparator.comparing(CoverLinks::edition, priority(query)));
+        return result;
+    }
+
+    private static boolean imageHost(String address, String domain) {
+        try {
+            String host = new URL(address).getHost().toLowerCase(Locale.ROOT);
+            return host.equals(domain) || host.endsWith("." + domain);
+        } catch (IOException invalid) {
+            return false;
+        }
     }
 
     static boolean matches(Query query, String title, String artist) {
@@ -338,8 +475,10 @@ final class ReleaseCatalog {
         for (int redirect = 0; redirect <= 4; redirect++) {
             String host = url.getHost().toLowerCase(Locale.ROOT);
             if (!"https".equals(url.getProtocol()) || url.getUserInfo() != null || url.getPort() != -1
-                    || !(host.equals("musicbrainz.org") || host.equals("itunes.apple.com")
-                    || host.equals("coverartarchive.org") || host.equals("archive.org") || host.endsWith(".archive.org"))) {
+                    || !(host.equals("musicbrainz.org") || host.equals("itunes.apple.com") || host.equals("api.deezer.com")
+                    || host.equals("coverartarchive.org") || host.equals("archive.org") || host.endsWith(".archive.org")
+                    || host.equals("mzstatic.com") || host.endsWith(".mzstatic.com")
+                    || host.equals("dzcdn.net") || host.endsWith(".dzcdn.net"))) {
                 throw new IOException("Каталог перенаправил запрос на неизвестный сервер.");
             }
             var connection = (HttpURLConnection) url.openConnection();

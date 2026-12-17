@@ -45,6 +45,7 @@ final class Documents {
     record Track(Uri uri, String name, long modified, boolean writable) {}
     record Tags(JSONObject fields, double duration, boolean hasCover, String signature, long modified, Bitmap preview) {}
     record Artwork(File file, String mime, int width, int height, String signature) {}
+    record CatalogPreview(Bitmap bitmap, int width, int height) {}
     record BackupStats(int count, long bytes) {}
     enum Save { UNCHANGED, UPDATED, COPIED, DATE_BLOCKED, ACCESS_REQUIRED }
 
@@ -53,6 +54,7 @@ final class Documents {
     private final File workspace;
     private final File backups;
     private final File artwork;
+    private final File artworkPreview;
     private PyObject python;
 
     Documents(Context context) {
@@ -61,6 +63,7 @@ final class Documents {
         workspace = new File(context.getCacheDir(), "audio");
         backups = new File(context.getFilesDir(), "originals");
         artwork = new File(context.getFilesDir(), "queue");
+        artworkPreview = new File(context.getCacheDir(), "cover-preview");
     }
 
     private PyObject python() throws IOException {
@@ -161,7 +164,7 @@ final class Documents {
         return new JSONObject(python().callAttr("cleanup", fields.toString()).toString());
     }
 
-    Artwork queue(Uri uri, String signature) throws IOException {
+    Artwork prepareArtwork(Uri uri, String signature) throws IOException {
         if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
             throw new IOException("Откройте картинку через галерею или системный выбор файлов.");
         }
@@ -169,13 +172,13 @@ final class Documents {
         try (InputStream source = resolver.openInputStream(uri)) {
             image = readLimited(source, IMAGE_LIMIT, "Для обложки выберите картинку до 16 МиБ.");
         }
-        makeDirectory(artwork);
+        makeDirectory(artworkPreview);
         CoverImage.Decoded decoded = CoverImage.decode(image);
         Bitmap bitmap = decoded.bitmap();
         File file = null;
         boolean saved = false;
         try {
-            file = File.createTempFile("cover-", ".image", artwork);
+            file = File.createTempFile("cover-", ".image", artworkPreview);
             try (var out = new FileOutputStream(file)) {
                 if (!bitmap.compress(decoded.format(), 92, out)) throw new IOException("Не удалось подготовить обложку.");
                 out.getFD().sync();
@@ -189,19 +192,10 @@ final class Documents {
         }
     }
 
-    Artwork queue(byte[] image, String signature) throws IOException {
-        BitmapFactory.Options options = imageBounds(image);
-        if ((!"image/jpeg".equals(options.outMimeType) && !"image/png".equals(options.outMimeType))
-                || options.outWidth <= 0 || options.outHeight <= 0
-                || (long) options.outWidth * options.outHeight > 25_000_000) {
-            throw new IOException("Выберите JPEG или PNG размером до 25 Мп и 16 МиБ.");
-        }
-        BitmapFactory.Options sampled = sample(options, 512);
-        Bitmap decoded = BitmapFactory.decodeByteArray(image, 0, image.length, sampled);
-        if (decoded == null) throw new IOException("Не удалось прочитать картинку.");
-        decoded.recycle();
-        makeDirectory(artwork);
-        File file = File.createTempFile("cover-", ".image", artwork);
+    Artwork prepareArtwork(byte[] image, String signature) throws IOException {
+        BitmapFactory.Options options = catalogBounds(image);
+        makeDirectory(artworkPreview);
+        File file = File.createTempFile("cover-", ".image", artworkPreview);
         try (var out = new FileOutputStream(file)) {
             out.write(image);
             out.getFD().sync();
@@ -210,6 +204,15 @@ final class Documents {
             throw error;
         }
         return new Artwork(file, options.outMimeType, options.outWidth, options.outHeight, signature);
+    }
+
+    Artwork queueArtwork(Artwork preview) throws IOException {
+        makeDirectory(artwork);
+        File destination = queuedFile(preview.file().getName());
+        if (destination.exists() || !preview.file().renameTo(destination)) {
+            throw new IOException("Не удалось добавить обложку в очередь. Выберите её заново.");
+        }
+        return new Artwork(destination, preview.mime(), preview.width(), preview.height(), preview.signature());
     }
 
     File queuedFile(String name) {
@@ -331,16 +334,22 @@ final class Documents {
         return BitmapFactory.decodeFile(image.getPath(), sample(bounds, maxEdge));
     }
 
-    static Bitmap preview(byte[] image, int maxEdge) {
-        var bounds = imageBounds(image);
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
-        return BitmapFactory.decodeByteArray(image, 0, image.length, sample(bounds, maxEdge));
+    static CatalogPreview catalogPreview(byte[] image) throws IOException {
+        var bounds = catalogBounds(image);
+        Bitmap bitmap = BitmapFactory.decodeByteArray(image, 0, image.length, sample(bounds, 250));
+        if (bitmap == null) throw new IOException("Не удалось прочитать картинку.");
+        return new CatalogPreview(bitmap, bounds.outWidth, bounds.outHeight);
     }
 
-    private static BitmapFactory.Options imageBounds(byte[] image) {
+    private static BitmapFactory.Options catalogBounds(byte[] image) throws IOException {
         var bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(image, 0, image.length, bounds);
+        if ((!"image/jpeg".equals(bounds.outMimeType) && !"image/png".equals(bounds.outMimeType))
+                || bounds.outWidth <= 0 || bounds.outHeight <= 0
+                || (long) bounds.outWidth * bounds.outHeight > 25_000_000) {
+            throw new IOException("Выберите JPEG или PNG размером до 25 Мп и 16 МиБ.");
+        }
         return bounds;
     }
 

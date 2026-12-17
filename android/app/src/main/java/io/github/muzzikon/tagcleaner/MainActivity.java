@@ -66,6 +66,7 @@ public final class MainActivity extends Activity {
     private static final String[] THEMES = {"Как в системе", "Светлая", "Тёмная"};
 
     private Workspace state;
+    private AlertDialog coverPreviewDialog;
     private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters, libraryTools, detailFooter;
     private View footerDivider;
     private FrameLayout details;
@@ -146,6 +147,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (coverPreviewDialog != null) coverPreviewDialog.dismiss();
         if (backRegistered && Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
@@ -546,6 +548,7 @@ public final class MainActivity extends Activity {
             state.showCoverResults = false;
             showCoverOptions();
         }
+        if (state.coverPreview != null && coverPreviewDialog == null) showCoverPreview(state.coverPreview);
     }
 
     private void updateStorageAccess() {
@@ -736,9 +739,7 @@ public final class MainActivity extends Activity {
             Documents.Artwork pending = state.queued.artwork();
             add(pendingCover, label("Новая обложка", 17, R.color.text, true), 0, 8, 0);
             image(pendingCover, state.queued.preview(), "Предпросмотр новой обложки");
-            String format = "image/png".equals(pending.mime()) ? "PNG" : "JPEG";
-            add(pendingCover, label(pending.width() + " × " + pending.height() + " · " + format, 13,
-                    R.color.muted, false), 0, 6, 0);
+            add(pendingCover, label(coverSize(pending), 13, R.color.muted, false), 0, 6, 0);
             boolean stale = !state.queued.artwork().signature().equals(data.tags().signature());
             if (stale) {
                 add(pendingCover, label("Файл изменился. Выберите обложку заново.", 14, R.color.error, false), 0, 8, 0);
@@ -770,6 +771,9 @@ public final class MainActivity extends Activity {
         if (state.detail == null || state.busy) return;
         var form = column();
         form.setPadding(dp(20), dp(12), dp(20), 0);
+        if (covers) {
+            add(form, label("Cover Art Archive · Apple Music · Deezer", 13, R.color.muted, false), 0, 10, 0);
+        }
         String title = state.draft.optString("title").trim(), artist = state.draft.optString("artist").trim();
         String file = state.detail.row().track.name();
         String[] parts = file.substring(0, file.lastIndexOf('.')).split("\\s+[-–—]\\s+", 2);
@@ -963,8 +967,8 @@ public final class MainActivity extends Activity {
             infoSize.setMarginStart(dp(12));
             row.addView(info, infoSize);
             add(info, label(edition.name(), 16, R.color.text, true), 0, 3, 0);
-            String source = candidate.group() ? "Обложка группы релизов" : "Cover Art Archive";
-            add(info, label(source, 12, R.color.accent, true), 0, 4, 0);
+            add(info, label(coverDimensions(candidate.width(), candidate.height()), 14, R.color.text, true), 0, 6, 0);
+            add(info, label(candidate.source(), 12, R.color.accent, true), 0, 4, 0);
             String metadata = editionMetadata(edition);
             if (!metadata.isEmpty()) add(info, label(metadata, 13, R.color.muted, false), 0, 5, 0);
             String warning = editionWarning(edition);
@@ -980,13 +984,37 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
+    private void showCoverPreview(Workspace.PreparedCover preview) {
+        var content = column();
+        add(content, label(coverSize(preview.artwork()), 17, R.color.text, true), 0, 3, 0);
+        add(content, label("Размер для записи", 13, R.color.muted, false), 0, 8, 0);
+        image(content, preview.preview(), "Предпросмотр обложки");
+        coverPreviewDialog = new AlertDialog.Builder(this).setTitle("Предпросмотр обложки")
+                .setView(editionScroll(content))
+                .setNegativeButton("Отмена", (dialog, which) -> state.discardCoverPreview())
+                .setPositiveButton("В очередь", (dialog, which) -> state.queueCoverPreview())
+                .setOnCancelListener(dialog -> state.discardCoverPreview())
+                .create();
+        coverPreviewDialog.setOnDismissListener(dialog -> coverPreviewDialog = null);
+        coverPreviewDialog.show();
+    }
+
+    private static String coverSize(Documents.Artwork artwork) {
+        String format = "image/png".equals(artwork.mime()) ? "PNG" : "JPEG";
+        return coverDimensions(artwork.width(), artwork.height()) + " · " + format;
+    }
+
+    private static String coverDimensions(int width, int height) {
+        return width + " × " + height + " пикс.";
+    }
+
     private void openEditionCover(ReleaseCatalog.Edition edition) {
         if (state.detail == null || state.busy) return;
         setTab(1);
         detailScroll.scrollTo(0, 0);
         ReleaseCatalog.Query query = new ReleaseCatalog.Query(edition.artist(), edition.trackTitle(), "", edition.name(),
                 Math.round(state.detail.tags().duration() * 1000));
-        state.searchCovers(query, edition.provider() == ReleaseCatalog.Provider.BRAINZ ? edition : null);
+        state.searchCovers(query, edition);
     }
 
     private void action(String text, boolean primary, Runnable handler) {
