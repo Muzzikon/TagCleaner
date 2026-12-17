@@ -76,7 +76,7 @@ final class Workspace {
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final Documents files;
     private final TrackOrder trackOrder;
-    private final ReleaseCatalog catalog = new ReleaseCatalog();
+    private final ReleaseCatalog catalog;
     private final SharedPreferences preferences;
     private final SharedPreferences coverVerdicts;
 
@@ -110,6 +110,7 @@ final class Workspace {
 
     Workspace(Context context) {
         files = new Documents(context);
+        catalog = new ReleaseCatalog(context.getCacheDir());
         trackOrder = new TrackOrder(files, context.getFilesDir());
         preferences = context.getSharedPreferences("workspace", Context.MODE_PRIVATE);
         coverVerdicts = context.getSharedPreferences("cover_verdicts", Context.MODE_PRIVATE);
@@ -488,11 +489,16 @@ final class Workspace {
     private void resetCatalog() {
         discardCoverPreview();
         releases = new ArrayList<>();
-        candidates = new ArrayList<>();
+        replaceCoverResults(new ArrayList<>());
         chosenEdition = null;
         releaseNotice = null;
         showReleaseResults = false;
         showCoverResults = false;
+    }
+
+    private void replaceCoverResults(List<ReleaseCatalog.Cover> results) {
+        for (ReleaseCatalog.Cover cover : candidates) cover.cachedImage().delete();
+        candidates = results;
     }
 
     ReleaseCatalog.Query catalogQuery(String artist, String title, String edition) {
@@ -544,10 +550,11 @@ final class Workspace {
         submit(selected == null ? "Ищем обложки в трёх каталогах…" : "Ищем обложку издания…", true,
                 () -> catalog.covers(query, selected, cancelled::get), result -> {
                     if (cancelled.get()) {
+                        for (ReleaseCatalog.Cover cover : result.items()) cover.cachedImage().delete();
                         message = "Поиск остановлен.";
                         return;
                     }
-                    candidates = result.items();
+                    replaceCoverResults(result.items());
                     showCoverResults = !candidates.isEmpty();
                     JSONObject saved = detail.tags().fields();
                     boolean wholeTrack = selected == null && query.edition().isEmpty()
@@ -762,6 +769,7 @@ final class Workspace {
         cancelled.set(true);
         listener = null;
         discardCoverPreview();
+        replaceCoverResults(new ArrayList<>());
     }
 
     private <T> void submit(String progress, boolean canCancel, Task<T> task, Consumer<T> success) {

@@ -7,6 +7,10 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -31,7 +35,7 @@ final class ReleaseCatalog {
     private static final String APPLE = "https://itunes.apple.com/";
     private static final String ARCHIVE = "https://coverartarchive.org/";
     private static final String DEEZER = "https://api.deezer.com/";
-    private static final String USER_AGENT = "TagCleanerAndroid/1.3.1 (https://github.com/Muzzikon/TagCleaner)";
+    private static final String USER_AGENT = "TagCleanerAndroid/1.3.2 (https://github.com/Muzzikon/TagCleaner)";
     private static final int JSON_LIMIT = 4 * 1024 * 1024;
     private static final int COVERS_PER_PROVIDER = 3;
     private static final Pattern MBID = Pattern.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
@@ -52,7 +56,8 @@ final class ReleaseCatalog {
     record Edition(Provider provider, String id, String trackId, String name, String date, String country, String format,
                    String trackTitle, String artist, long length, String group, boolean official) {}
     record Choice(Edition edition, Map<String, String> tags, String barcode) {}
-    record Cover(Edition edition, boolean group, String address, Bitmap preview, int width, int height) {
+    record Cover(Edition edition, boolean group, String address, File cachedImage,
+                 Bitmap preview, int width, int height) {
         String source() {
             if (edition.provider() != Provider.BRAINZ) return edition.provider().label;
             return group ? "Cover Art Archive · группа релизов" : "Cover Art Archive";
@@ -61,7 +66,10 @@ final class ReleaseCatalog {
     record Result<T>(List<T> items, String warning) {}
     private record CoverLinks(Edition edition, String[] addresses) {}
 
+    private final File cache;
     private long lastBrainzRequest = -1000;
+
+    ReleaseCatalog(File cache) { this.cache = cache; }
 
     Result<Edition> releases(Query query, BooleanSupplier cancelled) {
         var matches = new ArrayList<Edition>();
@@ -271,11 +279,13 @@ final class ReleaseCatalog {
         boolean duplicate = results.stream().anyMatch(found -> found.edition().provider() == cover.edition().provider()
                 && found.width() == cover.width() && found.height() == cover.height()
                 && found.preview().sameAs(cover.preview()));
-        if (duplicate) cover.preview().recycle();
-        else results.add(cover);
+        if (duplicate) {
+            cover.cachedImage().delete();
+            cover.preview().recycle();
+        } else results.add(cover);
     }
 
-    private static Cover loadCover(Edition edition, boolean group, String[] addresses, BooleanSupplier cancelled)
+    private Cover loadCover(Edition edition, boolean group, String[] addresses, BooleanSupplier cancelled)
             throws IOException {
         IOException failure = null;
         for (String address : addresses) {
@@ -284,7 +294,18 @@ final class ReleaseCatalog {
                 byte[] bytes = fetch(address, Documents.IMAGE_LIMIT);
                 if (bytes == null) continue;
                 var preview = Documents.catalogPreview(bytes);
-                return new Cover(edition, group, address, preview.bitmap(), preview.width(), preview.height());
+                File image = null;
+                try {
+                    image = File.createTempFile("catalog-art-", ".image", cache);
+                    try (var output = new FileOutputStream(image)) {
+                        output.write(bytes);
+                    }
+                    return new Cover(edition, group, address, image, preview.bitmap(), preview.width(), preview.height());
+                } catch (IOException error) {
+                    if (image != null) image.delete();
+                    preview.bitmap().recycle();
+                    throw error;
+                }
             } catch (IOException error) {
                 failure = error;
             }
@@ -294,6 +315,11 @@ final class ReleaseCatalog {
     }
 
     byte[] artwork(Cover cover) throws IOException {
+        try (var input = new FileInputStream(cover.cachedImage())) {
+            return Documents.readLimited(input, Documents.IMAGE_LIMIT);
+        } catch (FileNotFoundException evicted) {
+            // Android can reclaim cache space while the result is still open.
+        }
         byte[] bytes = fetch(cover.address(), Documents.IMAGE_LIMIT);
         if (bytes == null) throw new IOException("Обложка больше недоступна в каталоге.");
         return bytes;
