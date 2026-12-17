@@ -440,6 +440,19 @@ public final class MainActivity extends Activity {
             state.storageNotice = null;
             showStorageAccess(request);
         }
+        if (state.showReleaseResults) {
+            state.showReleaseResults = false;
+            showReleaseOptions();
+        }
+        if (state.releaseNotice != null) {
+            ReleaseCatalog.Choice choice = state.releaseNotice;
+            state.releaseNotice = null;
+            showReleasePreview(choice);
+        }
+        if (state.showCoverResults) {
+            state.showCoverResults = false;
+            showCoverOptions();
+        }
     }
 
     private void stateMessage() {
@@ -499,6 +512,14 @@ public final class MainActivity extends Activity {
     }
 
     private void showTags(Workspace.Detail data) {
+        action("Выбрать релиз", false, () -> searchCatalog(false));
+        if (!state.releases.isEmpty()) {
+            action("Найденные релизы · " + state.releases.size(), false, this::showReleaseOptions);
+        }
+        if (state.chosenEdition != null) {
+            add(detailContent, label(state.chosenEdition.name() + " · " + state.chosenEdition.provider().label,
+                    14, R.color.accent, false), 0, 10, 0);
+        }
         for (int index = 0; index < Workspace.FIELDS.length; index++) {
             String field = Workspace.FIELDS[index];
             var editor = new EditText(this);
@@ -551,6 +572,13 @@ public final class MainActivity extends Activity {
     }
 
     private void showCover(Workspace.Detail data) {
+        action("Найти обложки по релизам", true, () -> searchCatalog(true));
+        if (state.chosenEdition != null) {
+            action("Обложка выбранного релиза", false, () -> openEditionCover(state.chosenEdition));
+        }
+        if (!state.candidates.isEmpty()) {
+            action("Найденные обложки · " + state.candidates.size(), false, this::showCoverOptions);
+        }
         add(detailContent, label(data.tags().hasCover() ? "Встроенная обложка" : "Встроенной обложки нет", 16,
                 R.color.text, true), 0, 10, 0);
         image(data.tags().preview(), "Встроенная обложка", 148);
@@ -573,20 +601,142 @@ public final class MainActivity extends Activity {
             action("Убрать из очереди", false, () -> state.removeQueue(data.row()));
         }
         action("Выбрать изображение", state.queued == null, this::chooseImageSource);
-        action("Найти обложку", false, state::searchCovers);
         action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
         showBackupAction(data);
-        if (!state.candidates.isEmpty()) {
-            add(detailContent, label("Варианты из MusicBrainz", 17, R.color.text, true), 14, 8, 0);
-            for (CoverSearch.Candidate candidate : state.candidates) {
-                CoverSearch.Edition edition = candidate.edition();
-                String release = edition.name() + (edition.date().isEmpty() ? "" : " · " + edition.date())
-                        + (edition.country().isEmpty() ? "" : " · " + edition.country());
-                add(detailContent, label(release, 15, R.color.text, false), 8, 8, 0);
-                image(candidate.preview(), "Обложка издания «" + edition.name() + "»", 116);
-                action("В очередь", false, () -> state.chooseCover(null, candidate));
-            }
+    }
+
+    private void searchCatalog(boolean covers) {
+        if (state.detail == null || state.busy) return;
+        var form = column();
+        form.setPadding(dp(20), dp(12), dp(20), 0);
+        String title = state.draft.optString("title").trim(), artist = state.draft.optString("artist").trim();
+        String file = state.detail.row().track.name();
+        String[] parts = file.substring(0, file.lastIndexOf('.')).split("\\s+[-–—]\\s+", 2);
+        if (parts.length == 2) {
+            if (artist.isEmpty()) artist = parts[0].trim();
+            if (title.isEmpty()) title = parts[1].trim();
         }
+        EditText artistEntry = catalogField(form, "Исполнитель", artist);
+        EditText titleEntry = catalogField(form, "Название трека", title);
+        EditText albumEntry = catalogField(form, "Название релиза (необязательно)", "");
+        var scroll = new ScrollView(this);
+        scroll.addView(form);
+        var dialog = new AlertDialog.Builder(this).setTitle(covers ? "Поиск обложек" : "Поиск релизов")
+                .setView(scroll).setNegativeButton("Отмена", null).setPositiveButton("Найти", null).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            ReleaseCatalog.Query query = state.catalogQuery(artistEntry.getText().toString(),
+                    titleEntry.getText().toString(), albumEntry.getText().toString());
+            if (query.artist().isEmpty() || query.title().isEmpty()) {
+                (query.artist().isEmpty() ? artistEntry : titleEntry).setError("Заполните поле для поиска.");
+                return;
+            }
+            dialog.dismiss();
+            detailScroll.scrollTo(0, 0);
+            if (covers) state.searchCovers(query, null);
+            else state.searchReleases(query);
+        });
+    }
+
+    private EditText catalogField(LinearLayout form, String name, String value) {
+        var input = new EditText(this);
+        input.setId(View.generateViewId());
+        var caption = label(name, 13, R.color.muted, true);
+        caption.setLabelFor(input.getId());
+        add(form, caption, 0, 2, 0);
+        input.setTextColor(color(R.color.text));
+        input.setTextSize(16);
+        input.setSingleLine(true);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(250)});
+        input.setText(value);
+        add(form, input, 0, 10, 0);
+        return input;
+    }
+
+    private void showReleaseOptions() {
+        if (state.detail == null || state.releases.isEmpty()) return;
+        List<ReleaseCatalog.Edition> options = state.releases;
+        String[] labels = new String[options.size()];
+        for (int i = 0; i < options.size(); i++) labels[i] = options.get(i).name() + "\n" + editionDescription(options.get(i));
+        new AlertDialog.Builder(this).setTitle("Выберите релиз").setItems(labels, (dialog, index) ->
+                state.resolveRelease(options.get(index))).setNegativeButton("Закрыть", null).show();
+    }
+
+    private String editionDescription(ReleaseCatalog.Edition edition) {
+        var parts = new ArrayList<String>();
+        parts.add(edition.provider().label);
+        if (!edition.date().isEmpty()) parts.add(edition.date());
+        if (!edition.country().isEmpty()) parts.add(edition.country().equals("XW") ? "Весь мир" : edition.country());
+        if (!edition.format().isEmpty()) parts.add(edition.format());
+        if (!edition.official()) parts.add("Неофициальное издание");
+        long length = Math.round(edition.length() / 1000.0);
+        if (length > 0) parts.add(String.format(Locale.getDefault(), "%d:%02d", length / 60, length % 60));
+        if (ReleaseCatalog.durationDiffers(Math.round(state.detail.tags().duration() * 1000), edition.length())) {
+            parts.add("Длительность отличается");
+        }
+        return String.join(" · ", parts);
+    }
+
+    private void showReleasePreview(ReleaseCatalog.Choice choice) {
+        var fields = new ArrayList<String>();
+        fields.add(editionDescription(choice.edition()));
+        for (int i = 0; i < Workspace.FIELDS.length; i++) {
+            String value = choice.tags().get(Workspace.FIELDS[i]);
+            if (value != null && !value.isEmpty()) fields.add(Workspace.LABELS[i] + " — " + value);
+        }
+        if (!choice.barcode().isEmpty()) fields.add("Штрихкод — " + choice.barcode());
+        var dialog = new AlertDialog.Builder(this).setTitle(choice.edition().name())
+                .setMessage(String.join("\n", fields))
+                .setNegativeButton("Назад", (view, which) -> showReleaseOptions())
+                .setNeutralButton("Обложка", (view, which) -> openEditionCover(choice.edition()))
+                .setPositiveButton("Заполнить теги", (view, which) -> {
+                    setTab(0);
+                    state.useRelease(choice);
+                });
+        dialog.show();
+    }
+
+    private void showCoverOptions() {
+        if (state.detail == null || state.candidates.isEmpty()) return;
+        var choices = column();
+        choices.setPadding(dp(16), dp(6), dp(16), 0);
+        var scroll = new ScrollView(this);
+        scroll.addView(choices);
+        var dialog = new AlertDialog.Builder(this).setTitle("Выберите обложку")
+                .setView(scroll).setNegativeButton("Закрыть", null).create();
+        for (ReleaseCatalog.Cover candidate : state.candidates) {
+            ReleaseCatalog.Edition edition = candidate.edition();
+            var row = line();
+            var thumbnail = new ImageView(this);
+            thumbnail.setImageBitmap(candidate.preview());
+            thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            thumbnail.setContentDescription("Обложка издания «" + edition.name() + "»");
+            row.addView(thumbnail, new LinearLayout.LayoutParams(dp(84), dp(84)));
+            var info = column();
+            var infoSize = new LinearLayout.LayoutParams(0, WRAP, 1);
+            infoSize.setMarginStart(dp(12));
+            row.addView(info, infoSize);
+            add(info, label(edition.name(), 16, R.color.text, true), 0, 3, 0);
+            String source = candidate.group() ? "Обложка группы релизов" : "Cover Art Archive";
+            add(info, label(editionDescription(edition) + "\n" + source, 13, R.color.muted, false), 0, 5, 0);
+            add(info, button("В предпросмотр", false, () -> {
+                dialog.dismiss();
+                setTab(1);
+                detailScroll.scrollTo(0, 0);
+                state.chooseCover(null, candidate);
+            }), 0, 0, 0);
+            add(choices, row, 6, 9, 0);
+        }
+        dialog.show();
+    }
+
+    private void openEditionCover(ReleaseCatalog.Edition edition) {
+        if (state.detail == null || state.busy) return;
+        setTab(1);
+        detailScroll.scrollTo(0, 0);
+        ReleaseCatalog.Query query = new ReleaseCatalog.Query(edition.artist(), edition.trackTitle(), "", edition.name(),
+                Math.round(state.detail.tags().duration() * 1000));
+        state.searchCovers(query, edition.provider() == ReleaseCatalog.Provider.BRAINZ ? edition : null);
     }
 
     private void action(String text, boolean primary, Runnable handler) {

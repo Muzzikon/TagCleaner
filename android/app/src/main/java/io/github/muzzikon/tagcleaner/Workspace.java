@@ -76,7 +76,7 @@ final class Workspace {
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final Documents files;
     private final TrackOrder trackOrder;
-    private final CoverSearch catalog = new CoverSearch();
+    private final ReleaseCatalog catalog = new ReleaseCatalog();
     private final SharedPreferences preferences;
     private final SharedPreferences coverVerdicts;
 
@@ -89,7 +89,11 @@ final class Workspace {
     Queued queued;
     Documents.BackupStats backupInfo;
     StorageRequest storageNotice, storageSettings;
-    List<CoverSearch.Candidate> candidates = new ArrayList<>();
+    List<ReleaseCatalog.Cover> candidates = new ArrayList<>();
+    List<ReleaseCatalog.Edition> releases = new ArrayList<>();
+    ReleaseCatalog.Edition chosenEdition;
+    ReleaseCatalog.Choice releaseNotice;
+    boolean showReleaseResults, showCoverResults;
     JSONObject draft = new JSONObject();
     boolean busy;
     boolean canCancel;
@@ -145,6 +149,7 @@ final class Workspace {
         if (busy || (folder == null && pickedFiles.isEmpty())) return;
         detail = null;
         queued = null;
+        resetCatalog();
         showDetail = false;
         rows.clear();
         byUri.clear();
@@ -232,7 +237,7 @@ final class Workspace {
         showDetail = true;
         detail = null;
         queued = null;
-        candidates = new ArrayList<>();
+        resetCatalog();
         detailRevision++;
         Documents.Artwork cover = cover(row);
         submit("Открываем трек…", false, () -> {
@@ -480,42 +485,91 @@ final class Workspace {
         });
     }
 
-    void searchCovers() {
+    private void resetCatalog() {
+        releases = new ArrayList<>();
+        candidates = new ArrayList<>();
+        chosenEdition = null;
+        releaseNotice = null;
+        showReleaseResults = false;
+        showCoverResults = false;
+    }
+
+    ReleaseCatalog.Query catalogQuery(String artist, String title, String edition) {
+        return new ReleaseCatalog.Query(artist.trim(), title.trim(), edition.trim(), draft.optString("album").trim(),
+                Math.round(detail.tags().duration() * 1000));
+    }
+
+    void searchReleases(ReleaseCatalog.Query query) {
+        if (detail == null || busy) return;
+        submit("Ищем релизы в MusicBrainz и Apple Music…", true, () -> catalog.releases(query, cancelled::get), result -> {
+            if (cancelled.get()) {
+                message = "Поиск остановлен.";
+                return;
+            }
+            releases = result.items();
+            showReleaseResults = !releases.isEmpty();
+            String found = releases.isEmpty() ? "Релизы для этого трека не найдены." : "Найдено релизов · " + releases.size();
+            message = result.warning().isEmpty() ? found
+                    : releases.isEmpty() ? result.warning() : found + "\n" + result.warning();
+            detailRevision++;
+        });
+    }
+
+    void resolveRelease(ReleaseCatalog.Edition edition) {
+        if (detail == null || busy || !releases.contains(edition)) return;
+        submit("Читаем треклист релиза…", true, () -> catalog.resolve(edition, cancelled::get), choice -> {
+            if (cancelled.get()) message = "Запрос остановлен.";
+            else {
+                releaseNotice = choice;
+                message = "";
+            }
+        });
+    }
+
+    void useRelease(ReleaseCatalog.Choice choice) {
+        if (detail == null || busy || !releases.contains(choice.edition())) return;
+        for (String field : FIELDS) {
+            String value = choice.tags().get(field);
+            if (value != null && !value.isEmpty()) put(draft, field, value);
+        }
+        chosenEdition = choice.edition();
+        detailRevision++;
+        setMessage("Данные релиза в черновике. Проверьте поля и нажмите «Сохранить теги».");
+    }
+
+    void searchCovers(ReleaseCatalog.Query query, ReleaseCatalog.Edition selected) {
         if (detail == null || busy) return;
         Row row = detail.row();
-        String artist = draft.optString("artist").trim();
-        String title = draft.optString("title").trim();
-        String album = draft.optString("album").trim();
-        double duration = detail.tags().duration();
-        if (artist.isEmpty() || title.isEmpty() || duration <= 0) {
-            setMessage("Для поиска укажите исполнителя и название трека. Нужна известная длительность.");
-            return;
-        }
-        candidates = new ArrayList<>();
-        detailRevision++;
         submit("Ищем обложки в MusicBrainz…", true,
-                () -> catalog.find(artist, title, album, duration, cancelled::get), result -> {
-                    candidates = result;
-                    if (!cancelled.get()) {
-                        row.noCandidate = result.isEmpty();
-                        SharedPreferences.Editor update = coverVerdicts.edit().remove(row.key);
-                        JSONObject saved = detail.tags().fields();
-                        if (row.noCandidate && !detail.tags().hasCover() && artist.equals(saved.optString("artist").trim())
-                                && title.equals(saved.optString("title").trim()) && album.equals(saved.optString("album").trim())) {
-                            update.putString(row.key, detail.tags().signature());
-                        }
-                        update.apply();
-                        message = result.isEmpty() ? "Для этого трека подходящие обложки не найдены."
-                                : "Проверьте издание и выберите обложку.";
-                    } else {
+                () -> catalog.covers(query, selected, cancelled::get), result -> {
+                    if (cancelled.get()) {
                         message = "Поиск остановлен.";
+                        return;
                     }
+                    candidates = result.items();
+                    showCoverResults = !candidates.isEmpty();
+                    JSONObject saved = detail.tags().fields();
+                    boolean wholeTrack = selected == null && query.edition().isEmpty()
+                            && query.artist().equals(saved.optString("artist").trim())
+                            && query.title().equals(saved.optString("title").trim())
+                            && query.preferredAlbum().equals(saved.optString("album").trim());
+                    if (!candidates.isEmpty() || (wholeTrack && result.warning().isEmpty())) {
+                        row.noCandidate = candidates.isEmpty();
+                        SharedPreferences.Editor update = coverVerdicts.edit().remove(row.key);
+                        if (row.noCandidate && !detail.tags().hasCover()) update.putString(row.key, detail.tags().signature());
+                        update.apply();
+                    }
+                    String empty = selected == null ? "Подходящие обложки не найдены."
+                            : "В Cover Art Archive нет обложки этого издания.";
+                    String found = candidates.isEmpty() ? empty : "Выберите обложку для предпросмотра.";
+                    message = result.warning().isEmpty() ? found
+                            : candidates.isEmpty() ? result.warning() : found + "\n" + result.warning();
                     listRevision++;
                     detailRevision++;
                 });
     }
 
-    void chooseCover(Uri image, CoverSearch.Candidate candidate) {
+    void chooseCover(Uri image, ReleaseCatalog.Cover candidate) {
         if (detail == null || busy) return;
         Detail selected = detail;
         String signature = selected.tags().signature();
