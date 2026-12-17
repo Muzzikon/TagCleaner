@@ -8,4 +8,4 @@
 
 В Android-сборку входят Chaquopy 17.2.0, CPython 3.14.8, OpenSSL 3.5.9 и Mutagen 1.48.1. Тексты лицензий входят в APK и доступны в [android/licenses](android/licenses). [Chaquopy](https://github.com/chaquo/chaquopy/tree/17.2.0) · [CPython](https://github.com/python/cpython/tree/v3.14.8) · [OpenSSL](https://github.com/openssl/openssl/tree/openssl-3.5.9) · [Mutagen](https://pypi.org/project/mutagen/1.48.1/)
 
-Исходный архив Mutagen приложен к [Android-релизу](https://github.com/Muzzikon/TagCleaner/releases/tag/android-v1.3.3).
+Исходный архив Mutagen приложен к [Android-релизу](https://github.com/Muzzikon/TagCleaner/releases/tag/android-v1.3.4).

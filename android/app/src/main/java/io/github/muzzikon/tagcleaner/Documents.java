@@ -10,6 +10,7 @@ import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 
+import com.chaquo.python.PyException;
 import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
@@ -149,12 +150,23 @@ final class Documents {
     Tags inspect(Track track, boolean preview) throws Exception {
         PyObject engine = python();
         File image = preview ? File.createTempFile("preview-", ".image", workspace) : null;
-        try (ParcelFileDescriptor descriptor = open(track.uri(), "r")) {
-            var data = new JSONObject(engine.callAttr("inspect", descriptor.getFd(), track.name(),
-                    image == null ? "" : image.getPath()).toString());
-            Bitmap bitmap = image == null || image.length() == 0 ? null : preview(image, 512);
-            return new Tags(data.getJSONObject("tags"), data.getDouble("duration"),
-                    data.getBoolean("cover"), data.getString("signature"), data.getLong("modified"), bitmap);
+        try {
+            for (int attempt = 0; ; attempt++) {
+                try (ParcelFileDescriptor descriptor = open(track.uri(), "r")) {
+                    var data = new JSONObject(engine.callAttr("inspect", descriptor.getFd(), track.name(),
+                            image == null ? "" : image.getPath()).toString());
+                    Bitmap bitmap = image == null || image.length() == 0 ? null : preview(image, 512);
+                    return new Tags(data.getJSONObject("tags"), data.getDouble("duration"),
+                            data.getBoolean("cover"), data.getString("signature"), data.getLong("modified"), bitmap);
+                } catch (PyException error) {
+                    String message = error.getMessage();
+                    if (attempt >= 3 || message == null || !message.endsWith("Файл изменился во время чтения.")) {
+                        throw error;
+                    }
+                    // Closing a writable Android document can trigger a deferred provider refresh.
+                    Thread.sleep(100L * (attempt + 1));
+                }
+            }
         } finally {
             if (image != null) image.delete();
         }

@@ -3,9 +3,9 @@
 TagCleaner помогает привести в порядок музыкальную библиотеку. Можно править теги, подбирать обложки из каталогов и вшивать выбранные изображения в несколько треков за один раз.
 
 [![Скачать TagCleaner для Windows](https://img.shields.io/badge/Скачать-TagCleaner%20для%20Windows%20x64-ef965e?style=for-the-badge)](https://github.com/Muzzikon/TagCleaner/releases/latest/download/TagCleaner-Windows-x64.zip)
-[![Скачать TagCleaner для Android](https://img.shields.io/badge/Скачать-TagCleaner%20для%20Android-3ddc84?style=for-the-badge)](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.3.3/TagCleaner-Android-1.3.3.apk)
+[![Скачать TagCleaner для Android](https://img.shields.io/badge/Скачать-TagCleaner%20для%20Android-3ddc84?style=for-the-badge)](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.3.4/TagCleaner-Android-1.3.4.apk)
 
-**[ZIP для Windows x64](https://github.com/Muzzikon/TagCleaner/releases/latest/download/TagCleaner-Windows-x64.zip)** · **[APK для Android](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.3.3/TagCleaner-Android-1.3.3.apk)** · [Все релизы](https://github.com/Muzzikon/TagCleaner/releases) · [Сообщить о проблеме](https://github.com/Muzzikon/TagCleaner/issues/new)
+**[ZIP для Windows x64](https://github.com/Muzzikon/TagCleaner/releases/latest/download/TagCleaner-Windows-x64.zip)** · **[APK для Android](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.3.4/TagCleaner-Android-1.3.4.apk)** · [Все релизы](https://github.com/Muzzikon/TagCleaner/releases) · [Сообщить о проблеме](https://github.com/Muzzikon/TagCleaner/issues/new)
 
 [Руководство для Windows](docs/guide.md) · [Руководство для Android](android/README.md) · [Как работает TagCleaner](docs/architecture.md)
 

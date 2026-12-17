@@ -686,17 +686,7 @@ final class Workspace {
                     if (result == Documents.Save.DATE_BLOCKED) {
                         throw new IllegalStateException("Обложка не вшита. Хранилище не позволяет сохранить время изменения трека.");
                     }
-                    boolean isOpen = selected != null && selected.row() == row;
-                    Documents.Tags tags = files.inspect(row.track, isOpen);
-                    boolean backup = isOpen && files.hasBackup(row.track.uri());
-                    ui.post(() -> {
-                        long previous = row.modified;
-                        row.update(tags);
-                        if (previous != row.modified) reorder();
-                        row.error = null;
-                        if (isOpen) detail = new Detail(row, tags, backup, null);
-                        removeQueue(row);
-                    });
+                    refreshWrittenCover(row, selected != null && selected.row() == row);
                 } catch (Exception error) {
                     String failure = errorText(error);
                     ui.post(() -> {
@@ -721,6 +711,27 @@ final class Workspace {
                 storageNotice = new StorageRequest(() -> applyQueue(only), false);
             }
         });
+    }
+
+    private void refreshWrittenCover(Row row, boolean isOpen) {
+        try {
+            Documents.Tags tags = files.inspect(row.track, isOpen);
+            boolean backup = isOpen && files.hasBackup(row.track.uri());
+            ui.post(() -> {
+                long previous = row.modified;
+                row.update(tags);
+                if (previous != row.modified) reorder();
+                row.error = null;
+                if (isOpen) detail = new Detail(row, tags, backup, null);
+                removeQueue(row);
+            });
+        } catch (Exception error) {
+            Log.w("TagCleaner", "Could not reread track after writing artwork", error);
+            ui.post(() -> {
+                row.error = "Обложка вшита. Нажмите «Открыть заново», чтобы обновить карточку.";
+                removeQueue(row);
+            });
+        }
     }
 
     private void saveQueue() {
