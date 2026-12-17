@@ -85,6 +85,7 @@ final class Workspace {
     List<Uri> pickedFiles = new ArrayList<>();
     Uri reopen;
     Uri imageTarget;
+    boolean exportCover;
     Detail detail;
     PreparedCover queued, coverPreview;
     Documents.BackupStats backupInfo;
@@ -401,13 +402,13 @@ final class Workspace {
         });
     }
 
-    void save(Uri export, boolean includeCover) {
+    void save(Uri export, boolean coverOnly) {
         if (detail == null || detail.readFailure() != null || busy) return;
         Detail selected = detail;
-        JSONObject updates = fieldsCopy(draft);
-        Documents.Artwork cover = includeCover ? cover(selected.row()) : null;
-        if (cover != null && !cover.signature().equals(selected.tags().signature())) {
-            setMessage("Файл изменился. Выберите обложку заново перед сохранением копии.");
+        JSONObject updates = coverOnly ? new JSONObject() : fieldsCopy(draft);
+        Documents.Artwork cover = coverOnly ? cover(selected.row()) : null;
+        if (coverOnly && (cover == null || !cover.signature().equals(selected.tags().signature()))) {
+            setMessage("Выберите обложку заново перед сохранением копии.");
             return;
         }
         submit(export == null ? "Сохраняем теги…" : "Сохраняем копию…", false, () -> {
@@ -424,7 +425,7 @@ final class Workspace {
             if (saved.result() == Documents.Save.ACCESS_REQUIRED) {
                 storageNotice = new StorageRequest(export == null ? () -> {
                     if (detail == selected && fieldsCopy(draft).toString().equals(updates.toString())) {
-                        save(null, includeCover);
+                        save(null, false);
                     } else {
                         setMessage("Доступ включён. Повторите сохранение выбранного трека.");
                     }
@@ -433,7 +434,8 @@ final class Workspace {
             message = switch (saved.result()) {
                 case UNCHANGED -> "В тегах нет изменений.";
                 case UPDATED -> "Теги сохранены. Дата изменения файла сохранена.";
-                case COPIED -> "Копия сохранена с исходной датой.";
+                case COPIED -> coverOnly ? "Копия с вшитой обложкой сохранена с исходной датой."
+                        : "Копия сохранена с исходной датой.";
                 case ACCESS_REQUIRED -> "Для сохранения времени изменения нужен дополнительный доступ Android.";
                 case DATE_BLOCKED -> export == null
                         ? "Запись отменена. Хранилище не позволяет сохранить время изменения трека."
@@ -541,7 +543,7 @@ final class Workspace {
         }
         chosenEdition = choice.edition();
         detailRevision++;
-        setMessage("Данные релиза в черновике. Проверьте поля и нажмите «Сохранить теги».");
+        setMessage("Данные релиза в черновике. Проверьте поля и подтвердите правки галочкой.");
     }
 
     void searchCovers(ReleaseCatalog.Query query, ReleaseCatalog.Edition selected) {
@@ -627,7 +629,7 @@ final class Workspace {
             coverVerdicts.edit().remove(selected.row().key).apply();
             listRevision++;
             detailRevision++;
-            message = "Обложка добавлена в очередь.";
+            message = "Обложка выбрана. Нажмите галочку, чтобы применить её.";
         });
     }
 
@@ -709,8 +711,12 @@ final class Workspace {
             }
             return new int[]{done, errors, needsAccess ? 1 : 0};
         }, result -> {
-            message = (cancelled.get() ? "Остановлено · " : "Готово · ")
-                    + (result[0] - result[1]) + " из " + total + (result[1] == 0 ? "" : " · ошибок: " + result[1]);
+            if (!cancelled.get() && total == 1 && result[1] == 0) {
+                message = "Обложка вшита в аудиофайл. Дата изменения сохранена.";
+            } else {
+                message = (cancelled.get() ? "Остановлено · " : "Готово · ")
+                        + (result[0] - result[1]) + " из " + total + (result[1] == 0 ? "" : " · ошибок: " + result[1]);
+            }
             if (!cancelled.get() && result[2] != 0) {
                 storageNotice = new StorageRequest(() -> applyQueue(only), false);
             }

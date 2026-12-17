@@ -67,20 +67,19 @@ public final class MainActivity extends Activity {
 
     private Workspace state;
     private AlertDialog coverPreviewDialog;
-    private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters, libraryTools, detailFooter;
-    private View footerDivider;
+    private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters, libraryTools;
     private FrameLayout details;
     private ScrollView detailScroll;
     private ListView trackList;
     private TrackAdapter adapter;
     private TextView heading, statusText, emptyText, trackCount;
-    private Button menu, back, stop, section, queueAction, editOrder, applyOrder, storageAccess, detailSave;
+    private Button menu, back, stop, section, queueAction, editOrder, applyOrder, storageAccess, applyEditor;
     private TextView orderHint;
     private ProgressBar progress, orderProgress;
     private final List<View> detailActions = new ArrayList<>();
     private int seenList = -1, seenDetail = -1, builtTab = -1, tab;
     private Workspace.Row renderedRow;
-    private boolean split, compact, backRegistered, keyboardVisible;
+    private boolean split, compact, backRegistered;
     private Workspace.Row draggedTrack;
     private int dragStart, dragY;
     private final Runnable dragScroll = this::scrollDraggedTrack;
@@ -192,11 +191,6 @@ public final class MainActivity extends Activity {
                 var padding = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
                         | WindowInsets.Type.ime());
                 view.setPadding(padding.left, padding.top, padding.right, padding.bottom);
-                boolean keyboard = insets.isVisible(WindowInsets.Type.ime());
-                if (keyboardVisible != keyboard) {
-                    keyboardVisible = keyboard;
-                    placeSaveAction();
-                }
                 return insets;
             });
         }
@@ -240,6 +234,9 @@ public final class MainActivity extends Activity {
         menu.setContentDescription("Действия с библиотекой");
         menu.setTextSize(24);
         toolbar.addView(menu, new LinearLayout.LayoutParams(dp(48), WRAP));
+        applyEditor = button("✓", true, this::saveEditor);
+        applyEditor.setTextSize(21);
+        toolbar.addView(applyEditor, new LinearLayout.LayoutParams(dp(52), WRAP));
         applyOrder = button("✓", true, state::applyOrder);
         applyOrder.setTextSize(21);
         applyOrder.setContentDescription("Применить порядок треков");
@@ -297,7 +294,6 @@ public final class MainActivity extends Activity {
                 updateStorageAccess();
                 updateFilterLabel();
             }
-            if (bottom - top != oldBottom - oldTop) placeSaveAction();
         });
         setPanes();
     }
@@ -404,15 +400,6 @@ public final class MainActivity extends Activity {
         detailContent.setFocusableInTouchMode(true);
         detailScroll.addView(detailContent, new ScrollView.LayoutParams(MATCH, WRAP, Gravity.CENTER_HORIZONTAL));
         inspector.addView(detailScroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        footerDivider = divider();
-        footerDivider.setVisibility(View.GONE);
-        inspector.addView(footerDivider, new LinearLayout.LayoutParams(MATCH, dp(1)));
-        detailFooter = new CappedColumn();
-        detailFooter.setPadding(dp(16), dp(8), dp(16), dp(8));
-        detailFooter.setVisibility(View.GONE);
-        var footerSize = new LinearLayout.LayoutParams(MATCH, WRAP);
-        footerSize.gravity = Gravity.CENTER_HORIZONTAL;
-        inspector.addView(detailFooter, footerSize);
     }
 
     private boolean dragTrack(DragEvent event) {
@@ -521,6 +508,7 @@ public final class MainActivity extends Activity {
             emptyText.setText(state.rows.isEmpty() ? "Выберите папку или файлы с музыкой" : "В этом разделе нет треков по вашему запросу");
         }
         if (seenDetail != state.detailRevision || builtTab != tab) renderDetail();
+        updateEditorAction();
         menu.setEnabled(!state.busy);
         trackList.setEnabled(!state.busy);
         for (View action : detailActions) action.setEnabled(!state.busy);
@@ -552,7 +540,8 @@ public final class MainActivity extends Activity {
     }
 
     private void updateStorageAccess() {
-        boolean available = Build.VERSION.SDK_INT >= 30 && state.orderPreview == null;
+        boolean available = Build.VERSION.SDK_INT >= 30 && state.orderPreview == null
+                && (split || !state.showDetail);
         storageAccess.setVisibility(available ? View.VISIBLE : View.GONE);
         if (!available) return;
         boolean allowed = DocumentTimes.hasFullAccess();
@@ -560,6 +549,41 @@ public final class MainActivity extends Activity {
         storageAccess.setContentDescription(allowed ? "Доступ к файлам включён. Открыть настройки"
                 : "Доступ к файлам. Открыть настройки");
         storageAccess.setEnabled(!state.busy);
+    }
+
+    private void updateEditorAction() {
+        Workspace.Detail data = state.detail;
+        boolean visible = state.orderPreview == null && (split || state.showDetail)
+                && data != null && data.readFailure() == null;
+        applyEditor.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (!visible) return;
+        boolean cover = tab == 1;
+        boolean writable = data.row().track.writable();
+        boolean ready = cover ? state.queued != null
+                && state.queued.artwork().signature().equals(data.tags().signature())
+                : !writable || hasTagChanges();
+        String description = cover ? (writable ? "Вшить обложку в трек" : "Сохранить копию с обложкой")
+                : (writable ? "Сохранить теги" : "Сохранить копию с тегами");
+        applyEditor.setContentDescription(description);
+        if (Build.VERSION.SDK_INT >= 26) applyEditor.setTooltipText(description);
+        applyEditor.setEnabled(ready && !state.busy);
+    }
+
+    private boolean hasTagChanges() {
+        if (state.detail == null) return false;
+        var saved = state.detail.tags().fields();
+        for (String field : Workspace.FIELDS) {
+            if (!saved.optString(field).equals(state.draft.optString(field))) return true;
+        }
+        return false;
+    }
+
+    private void saveEditor() {
+        if (!applyEditor.isEnabled() || state.detail == null) return;
+        hideKeyboard();
+        if (!state.detail.row().track.writable()) export(tab == 1);
+        else if (tab == 1) state.applyQueue(state.detail.row());
+        else state.save(null, false);
     }
 
     private void updateFilterLabel() {
@@ -588,11 +612,7 @@ public final class MainActivity extends Activity {
         renderedRow = row;
         builtTab = tab;
         detailActions.clear();
-        detailSave = null;
         detailContent.removeAllViews();
-        detailFooter.removeAllViews();
-        detailFooter.setVisibility(View.GONE);
-        footerDivider.setVisibility(View.GONE);
         if (data == null) {
             add(detailContent, label("Выберите трек в библиотеке", 17, R.color.muted, false), 12, 0, 0);
             return;
@@ -650,29 +670,9 @@ public final class MainActivity extends Activity {
         addTagGroup("Альбом и нумерация", 2, 3, 4, 5, 6);
         action("Очистить текст тегов", false, state::clean);
         action("Заполнить из имени файла", false, this::fillFromFilename);
-        boolean writable = data.row().track.writable();
-        if (writable) action("Сохранить копию", false, this::export);
+        if (data.row().track.writable()) action("Сохранить копию", false, () -> export(false));
         showBackupAction(data);
         action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
-        detailSave = button(writable ? "Сохранить теги" : "Сохранить копию", true, () -> {
-            hideKeyboard();
-            if (writable) state.save(null, false);
-            else export();
-        });
-        detailActions.add(detailSave);
-        placeSaveAction();
-    }
-
-    private void placeSaveAction() {
-        if (detailSave == null) return;
-        boolean pinned = !keyboardVisible && body.getHeight() >= dp(230);
-        LinearLayout target = pinned ? detailFooter : detailContent;
-        if (detailSave.getParent() != target) {
-            if (detailSave.getParent() instanceof ViewGroup parent) parent.removeView(detailSave);
-            add(target, detailSave, 0, 0, 0);
-        }
-        detailFooter.setVisibility(pinned ? View.VISIBLE : View.GONE);
-        footerDivider.setVisibility(pinned ? View.VISIBLE : View.GONE);
     }
 
     private void addTagGroup(String heading, int... indices) {
@@ -697,7 +697,10 @@ public final class MainActivity extends Activity {
             editor.setPadding(dp(12), dp(8), dp(12), dp(8));
             editor.setBackground(inputBackground());
             editor.setText(state.draft.optString(field));
-            watch(editor, value -> Workspace.put(state.draft, field, value));
+            watch(editor, value -> {
+                Workspace.put(state.draft, field, value);
+                updateEditorAction();
+            });
             detailActions.add(editor);
             add(group, editor, 0, 10, 0);
         }
@@ -743,11 +746,10 @@ public final class MainActivity extends Activity {
             boolean stale = !state.queued.artwork().signature().equals(data.tags().signature());
             if (stale) {
                 add(pendingCover, label("Файл изменился. Выберите обложку заново.", 14, R.color.error, false), 0, 8, 0);
-            } else if (data.row().track.writable()) {
-                detailAction(pendingCover, data.tags().hasCover() ? "Заменить обложку" : "Вшить обложку", true,
-                        () -> confirmCoverWrite(data));
             } else {
-                detailAction(pendingCover, "Сохранить копию с обложкой", true, this::export);
+                String hint = data.row().track.writable() ? "Галочка вшивает обложку в трек"
+                        : "Галочка сохраняет копию с обложкой";
+                add(pendingCover, label(hint, 14, R.color.text, false), 0, 8, 0);
             }
             detailAction(pendingCover, "Убрать из очереди", false, () -> state.removeQueue(data.row()));
         }
@@ -991,9 +993,9 @@ public final class MainActivity extends Activity {
         image(content, preview.preview(), "Предпросмотр обложки");
         coverPreviewDialog = new AlertDialog.Builder(this).setTitle("Предпросмотр обложки")
                 .setView(editionScroll(content))
-                .setNegativeButton("Отмена", (dialog, which) -> state.discardCoverPreview())
-                .setPositiveButton("В очередь", (dialog, which) -> state.queueCoverPreview())
-                .setOnCancelListener(dialog -> state.discardCoverPreview())
+                .setNegativeButton("Отмена", (window, which) -> state.discardCoverPreview())
+                .setPositiveButton("Выбрать обложку", (window, which) -> state.queueCoverPreview())
+                .setOnCancelListener(window -> state.discardCoverPreview())
                 .create();
         coverPreviewDialog.setOnDismissListener(dialog -> coverPreviewDialog = null);
         coverPreviewDialog.show();
@@ -1130,16 +1132,8 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmDiscard(Runnable action) {
-        if (state.detail == null || state.detail.readFailure() != null
-                || state.detail.tags().fields().toString().equals(state.draft.toString())) action.run();
+        if (!hasTagChanges() || state.detail.readFailure() != null) action.run();
         else confirm("Закрыть черновик?", "Несохранённые правки тегов будут сброшены.", "Продолжить", action);
-    }
-
-    private void confirmCoverWrite(Workspace.Detail data) {
-        boolean replace = data.tags().hasCover();
-        confirm(replace ? "Заменить встроенную обложку?" : "Вшить обложку?",
-                "Новая обложка будет записана в трек «" + data.row().track.name() + "» с прежним временем изменения.",
-                replace ? "Заменить" : "Вшить", () -> state.applyQueue(data.row()));
     }
 
     private void confirm(String title, String message, String positive, Runnable action) {
@@ -1208,12 +1202,13 @@ public final class MainActivity extends Activity {
         launchPicker(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), ARTWORK);
     }
 
-    private void export() {
+    private void export(boolean coverOnly) {
         if (state.detail == null) return;
-        if (state.queued != null && !state.queued.artwork().signature().equals(state.detail.tags().signature())) {
-            state.setMessage("Выберите обложку заново или уберите её из очереди перед сохранением копии.");
+        if (coverOnly && (state.queued == null || !state.queued.artwork().signature().equals(state.detail.tags().signature()))) {
+            state.setMessage("Выберите обложку заново перед сохранением копии.");
             return;
         }
+        state.exportCover = coverOnly;
         String name = state.detail.row().track.name();
         int dot = name.lastIndexOf('.');
         String filename = dot < 0 ? name + " (копия)" : name.substring(0, dot) + " (копия)" + name.substring(dot);
@@ -1241,7 +1236,7 @@ public final class MainActivity extends Activity {
             if (!DocumentTimes.hasFullAccess()) {
                 state.setMessage("Доступ к файлам не выдан.");
             } else if (storage != null && storage.copy() && state.detail != null) {
-                export();
+                export(state.exportCover);
             } else if (storage != null && storage.retry() != null) {
                 storage.retry().run();
             } else {
@@ -1267,7 +1262,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (request == EXPORT && uri != null) {
-            state.save(uri, state.queued != null);
+            state.save(uri, state.exportCover);
         } else if (request == FOLDER && uri != null) {
             persist(uri, data.getFlags());
             state.setSource(uri, new ArrayList<>());
