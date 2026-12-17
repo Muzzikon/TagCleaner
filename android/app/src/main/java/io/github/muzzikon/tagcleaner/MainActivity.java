@@ -63,7 +63,7 @@ public final class MainActivity extends Activity {
     private ListView trackList;
     private TrackAdapter adapter;
     private TextView heading, statusText, emptyText;
-    private Button menu, back, stop, section, queueAction, editOrder, applyOrder;
+    private Button menu, back, stop, section, queueAction, editOrder, applyOrder, storageAccess;
     private TextView orderHint;
     private ProgressBar progress, orderProgress;
     private final List<View> detailActions = new ArrayList<>();
@@ -103,6 +103,12 @@ public final class MainActivity extends Activity {
         super.onStart();
         state.listener = this::render;
         render();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateStorageAccess();
     }
 
     @Override
@@ -168,8 +174,15 @@ public final class MainActivity extends Activity {
         toolbar.addView(mark, new LinearLayout.LayoutParams(dp(28), dp(28)));
         heading = label("TagCleaner", 20, R.color.text, true);
         heading.setPadding(dp(10), 0, 0, 0);
+        heading.setSingleLine(true);
+        heading.setEllipsize(TextUtils.TruncateAt.END);
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         toolbar.addView(heading, new LinearLayout.LayoutParams(0, WRAP, 1));
+        storageAccess = button("Доступ к файлам", false, () -> openStorageSettings(null));
+        storageAccess.setMaxWidth(dp(132));
+        var storageSize = new LinearLayout.LayoutParams(WRAP, WRAP);
+        storageSize.setMarginStart(dp(6));
+        toolbar.addView(storageAccess, storageSize);
         menu = button("⋮", false, this::openMenu);
         menu.setContentDescription("Действия с библиотекой");
         menu.setTextSize(24);
@@ -406,6 +419,7 @@ public final class MainActivity extends Activity {
         applyOrder.setEnabled(!state.busy && draggedTrack == null && state.orderChanged());
         back.setEnabled(!editing || (!state.busy && draggedTrack == null));
         menu.setVisibility(editing ? View.GONE : View.VISIBLE);
+        updateStorageAccess();
         libraryFilters.setVisibility(editing ? View.GONE : View.VISIBLE);
         orderHint.setVisibility(editing ? View.VISIBLE : View.GONE);
         editOrder.setVisibility(!editing && state.filter == 0 && state.search.trim().isEmpty() && state.rows.size() > 1
@@ -453,6 +467,17 @@ public final class MainActivity extends Activity {
             state.showCoverResults = false;
             showCoverOptions();
         }
+    }
+
+    private void updateStorageAccess() {
+        boolean available = Build.VERSION.SDK_INT >= 30 && state.orderPreview == null;
+        storageAccess.setVisibility(available ? View.VISIBLE : View.GONE);
+        if (!available) return;
+        boolean allowed = DocumentTimes.hasFullAccess();
+        storageAccess.setText(allowed ? "Доступ ✓" : "Доступ к файлам");
+        storageAccess.setContentDescription(allowed ? "Доступ к файлам включён. Открыть настройки"
+                : "Доступ к файлам. Открыть настройки");
+        storageAccess.setEnabled(!state.busy);
     }
 
     private void stateMessage() {
@@ -655,38 +680,88 @@ public final class MainActivity extends Activity {
 
     private void showReleaseOptions() {
         if (state.detail == null || state.releases.isEmpty()) return;
-        List<ReleaseCatalog.Edition> options = state.releases;
-        String[] labels = new String[options.size()];
-        for (int i = 0; i < options.size(); i++) labels[i] = options.get(i).name() + "\n" + editionDescription(options.get(i));
-        new AlertDialog.Builder(this).setTitle("Выберите релиз").setItems(labels, (dialog, index) ->
-                state.resolveRelease(options.get(index))).setNegativeButton("Закрыть", null).show();
+        var choices = column();
+        var dialog = new AlertDialog.Builder(this).setTitle("Выберите релиз")
+                .setView(editionScroll(choices)).setNegativeButton("Закрыть", null).create();
+        for (ReleaseCatalog.Edition edition : state.releases) {
+            var card = line();
+            card.setPadding(dp(14), dp(12), dp(14), dp(12));
+            card.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff),
+                    shape(R.color.background, R.color.outline, 12), null));
+            var info = column();
+            String metadata = editionMetadata(edition);
+            String warning = editionWarning(edition);
+            add(info, label(edition.provider().label, 12, R.color.accent, true), 0, 3, 0);
+            add(info, label(edition.name(), 17, R.color.text, true), 0, 0, 0);
+            if (!metadata.isEmpty()) add(info, label(metadata, 13, R.color.muted, false), 5, 0, 0);
+            if (!warning.isEmpty()) add(info, label(warning, 13, R.color.accent, false), 5, 0, 0);
+            info.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            card.addView(info, new LinearLayout.LayoutParams(0, WRAP, 1));
+            var arrow = label("›", 24, R.color.muted, false);
+            arrow.setGravity(Gravity.END);
+            arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            card.addView(arrow, new LinearLayout.LayoutParams(dp(26), WRAP));
+            card.setFocusable(true);
+            String description = edition.name() + ". " + edition.provider().label;
+            if (!metadata.isEmpty()) description += ". " + metadata;
+            if (!warning.isEmpty()) description += ". " + warning;
+            card.setContentDescription(description);
+            card.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(View view, AccessibilityNodeInfo node) {
+                    super.onInitializeAccessibilityNodeInfo(view, node);
+                    node.setClassName(Button.class.getName());
+                }
+            });
+            card.setOnClickListener(view -> {
+                dialog.dismiss();
+                state.resolveRelease(edition);
+            });
+            add(choices, card, 0, 8, 0);
+        }
+        dialog.show();
     }
 
-    private String editionDescription(ReleaseCatalog.Edition edition) {
+    private ScrollView editionScroll(LinearLayout content) {
+        content.setPadding(dp(16), dp(8), dp(16), dp(8));
+        var scroll = new ScrollView(this);
+        scroll.setClipToPadding(false);
+        scroll.addView(content);
+        return scroll;
+    }
+
+    private String editionMetadata(ReleaseCatalog.Edition edition) {
         var parts = new ArrayList<String>();
-        parts.add(edition.provider().label);
         if (!edition.date().isEmpty()) parts.add(edition.date());
         if (!edition.country().isEmpty()) parts.add(edition.country().equals("XW") ? "Весь мир" : edition.country());
         if (!edition.format().isEmpty()) parts.add(edition.format());
         if (!edition.official()) parts.add("Неофициальное издание");
         long length = Math.round(edition.length() / 1000.0);
         if (length > 0) parts.add(String.format(Locale.getDefault(), "%d:%02d", length / 60, length % 60));
-        if (ReleaseCatalog.durationDiffers(Math.round(state.detail.tags().duration() * 1000), edition.length())) {
-            parts.add("Длительность отличается");
-        }
         return String.join(" · ", parts);
     }
 
+    private String editionWarning(ReleaseCatalog.Edition edition) {
+        return ReleaseCatalog.durationDiffers(Math.round(state.detail.tags().duration() * 1000), edition.length())
+                ? "Длительность отличается" : "";
+    }
+
     private void showReleasePreview(ReleaseCatalog.Choice choice) {
-        var fields = new ArrayList<String>();
-        fields.add(editionDescription(choice.edition()));
+        var content = column();
+        add(content, label(choice.edition().provider().label, 13, R.color.accent, true), 0, 8, 0);
+        String warning = editionWarning(choice.edition());
+        if (!warning.isEmpty()) add(content, label(warning, 13, R.color.accent, false), 0, 8, 0);
+        var fields = column();
+        fields.setBackground(shape(R.color.background, R.color.outline, 12));
+        fields.setPadding(dp(14), dp(12), dp(14), dp(12));
         for (int i = 0; i < Workspace.FIELDS.length; i++) {
             String value = choice.tags().get(Workspace.FIELDS[i]);
-            if (value != null && !value.isEmpty()) fields.add(Workspace.LABELS[i] + " — " + value);
+            if (value != null && !value.isEmpty()) addReleaseField(fields, Workspace.LABELS[i], value);
         }
-        if (!choice.barcode().isEmpty()) fields.add("Штрихкод — " + choice.barcode());
+        if (!choice.barcode().isEmpty()) addReleaseField(fields, "Штрихкод", choice.barcode());
+        add(content, fields, 0, 0, 0);
         var dialog = new AlertDialog.Builder(this).setTitle(choice.edition().name())
-                .setMessage(String.join("\n", fields))
+                .setView(editionScroll(content))
                 .setNegativeButton("Назад", (view, which) -> showReleaseOptions())
                 .setNeutralButton("Обложка", (view, which) -> openEditionCover(choice.edition()))
                 .setPositiveButton("Заполнить теги", (view, which) -> {
@@ -696,17 +771,26 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
+    private void addReleaseField(LinearLayout fields, String name, String value) {
+        if (fields.getChildCount() != 0) {
+            View separator = divider();
+            separator.setMinimumHeight(dp(1));
+            add(fields, separator, 8, 8, 0);
+        }
+        add(fields, label(name, 12, R.color.muted, true), 0, 2, 0);
+        add(fields, label(value, 16, R.color.text, false), 0, 0, 0);
+    }
+
     private void showCoverOptions() {
         if (state.detail == null || state.candidates.isEmpty()) return;
         var choices = column();
-        choices.setPadding(dp(16), dp(6), dp(16), 0);
-        var scroll = new ScrollView(this);
-        scroll.addView(choices);
         var dialog = new AlertDialog.Builder(this).setTitle("Выберите обложку")
-                .setView(scroll).setNegativeButton("Закрыть", null).create();
+                .setView(editionScroll(choices)).setNegativeButton("Закрыть", null).create();
         for (ReleaseCatalog.Cover candidate : state.candidates) {
             ReleaseCatalog.Edition edition = candidate.edition();
             var row = line();
+            row.setPadding(dp(12), dp(12), dp(12), dp(12));
+            row.setBackground(shape(R.color.background, R.color.outline, 12));
             var thumbnail = new ImageView(this);
             thumbnail.setImageBitmap(candidate.preview());
             thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -718,7 +802,11 @@ public final class MainActivity extends Activity {
             row.addView(info, infoSize);
             add(info, label(edition.name(), 16, R.color.text, true), 0, 3, 0);
             String source = candidate.group() ? "Обложка группы релизов" : "Cover Art Archive";
-            add(info, label(editionDescription(edition) + "\n" + source, 13, R.color.muted, false), 0, 5, 0);
+            add(info, label(source, 12, R.color.accent, true), 0, 4, 0);
+            String metadata = editionMetadata(edition);
+            if (!metadata.isEmpty()) add(info, label(metadata, 13, R.color.muted, false), 0, 5, 0);
+            String warning = editionWarning(edition);
+            if (!warning.isEmpty()) add(info, label(warning, 13, R.color.accent, false), 0, 5, 0);
             add(info, button("В предпросмотр", false, () -> {
                 dialog.dismiss();
                 setTab(1);
@@ -783,8 +871,8 @@ public final class MainActivity extends Activity {
         if (state.folder != null || !state.pickedFiles.isEmpty()) entries.add(0, 5, 2, "Пересканировать библиотеку");
         if (state.queueSize() > 0) entries.add(0, 6, 3, "Вшить обложки из очереди");
         entries.add(0, 7, 4, "Резервные копии");
-        if (Build.VERSION.SDK_INT >= 30 && !DocumentTimes.hasFullAccess()) {
-            entries.add(0, 8, 5, "Доступ для сохранения дат");
+        if (Build.VERSION.SDK_INT >= 30) {
+            entries.add(0, 8, 5, "Доступ ко всем файлам");
         }
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
@@ -792,7 +880,7 @@ public final class MainActivity extends Activity {
                 case 5 -> confirmDiscard(state::load);
                 case 6 -> confirmBatch(null);
                 case 7 -> state.showBackups();
-                case 8 -> showStorageAccess(new Workspace.StorageRequest(null, false));
+                case 8 -> openStorageSettings(null);
                 default -> { return false; }
             }
             return true;
@@ -809,15 +897,16 @@ public final class MainActivity extends Activity {
 
     private void openStorageSettings(Workspace.StorageRequest request) {
         if (Build.VERSION.SDK_INT < 30) return;
+        hideKeyboard();
         state.storageSettings = request;
         Intent settings = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                 Uri.fromParts("package", getPackageName(), null));
         try {
             startActivityForResult(settings, STORAGE_ACCESS);
-        } catch (ActivityNotFoundException unavailable) {
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
             try {
                 startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), STORAGE_ACCESS);
-            } catch (ActivityNotFoundException missingSettings) {
+            } catch (ActivityNotFoundException | SecurityException missingSettings) {
                 state.storageSettings = null;
                 state.setMessage("Не удалось открыть системные настройки доступа к файлам.");
             }
