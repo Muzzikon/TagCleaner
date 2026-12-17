@@ -1,3 +1,4 @@
 <resources>
     <string name="apply_queued">Вшить обложки · %1$d</string>
+    <string name="track_count">Треки · %1$d</string>
 </resources>

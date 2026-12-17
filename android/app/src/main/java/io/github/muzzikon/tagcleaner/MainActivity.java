@@ -4,12 +4,16 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -26,6 +30,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.MimeTypeMap;
@@ -55,27 +60,48 @@ public final class MainActivity extends Activity {
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final int SPLIT_WIDTH_DP = 720;
+    private static final int COMPACT_WIDTH_DP = 360;
+    private static final String APPEARANCE_PREFS = "appearance";
+    private static final String NIGHT_MODE = "night_mode";
+    private static final String[] THEMES = {"Как в системе", "Светлая", "Тёмная"};
 
     private Workspace state;
-    private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters;
+    private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters, libraryTools, detailFooter;
+    private View footerDivider;
     private FrameLayout details;
     private ScrollView detailScroll;
     private ListView trackList;
     private TrackAdapter adapter;
-    private TextView heading, statusText, emptyText;
-    private Button menu, back, stop, section, queueAction, editOrder, applyOrder, storageAccess;
+    private TextView heading, statusText, emptyText, trackCount;
+    private Button menu, back, stop, section, queueAction, editOrder, applyOrder, storageAccess, detailSave;
     private TextView orderHint;
     private ProgressBar progress, orderProgress;
     private final List<View> detailActions = new ArrayList<>();
     private int seenList = -1, seenDetail = -1, builtTab = -1, tab;
     private Workspace.Row renderedRow;
-    private boolean split, backRegistered;
+    private boolean split, compact, backRegistered, keyboardVisible;
     private Workspace.Row draggedTrack;
     private int dragStart, dragY;
     private final Runnable dragScroll = this::scrollDraggedTrack;
     private String shownQuery;
     private int shownFilter = -1;
     private OnBackInvokedCallback backCallback;
+
+    @Override
+    protected void attachBaseContext(Context base) {
+        int mode = appearance(base).getInt(NIGHT_MODE, 0);
+        if (mode == 1 || mode == 2) {
+            var override = new Configuration();
+            override.fontScale = 0;
+            override.uiMode = mode == 1 ? Configuration.UI_MODE_NIGHT_NO : Configuration.UI_MODE_NIGHT_YES;
+            base = base.createConfigurationContext(override);
+        }
+        super.attachBaseContext(base);
+    }
+
+    private static SharedPreferences appearance(Context context) {
+        return context.getSharedPreferences(APPEARANCE_PREFS, MODE_PRIVATE);
+    }
 
     @Override
     public void onCreate(Bundle saved) {
@@ -147,17 +173,41 @@ public final class MainActivity extends Activity {
 
     private void build() {
         root = column();
+        root.setFocusableInTouchMode(true);
         root.setBackgroundColor(color(R.color.background));
+        boolean lightBars = getResources().getBoolean(R.bool.light_system_bars);
+        if (Build.VERSION.SDK_INT < 26) {
+            getWindow().setNavigationBarColor(color(R.color.legacy_navigation));
+        } else if (Build.VERSION.SDK_INT < 35) {
+            View decor = getWindow().getDecorView();
+            int current = decor.getSystemUiVisibility();
+            int flag = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            decor.setSystemUiVisibility(lightBars ? current | flag : current & ~flag);
+        }
         if (Build.VERSION.SDK_INT >= 35) {
             getWindow().setDecorFitsSystemWindows(false);
             root.setOnApplyWindowInsetsListener((view, insets) -> {
                 var padding = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
                         | WindowInsets.Type.ime());
                 view.setPadding(padding.left, padding.top, padding.right, padding.bottom);
+                boolean keyboard = insets.isVisible(WindowInsets.Type.ime());
+                if (keyboardVisible != keyboard) {
+                    keyboardVisible = keyboard;
+                    placeSaveAction();
+                }
                 return insets;
             });
         }
         setContentView(root);
+        root.requestFocus();
+        if (Build.VERSION.SDK_INT >= 35) {
+            root.post(() -> {
+                int flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                WindowInsetsController controller = root.getWindowInsetsController();
+                if (controller != null) controller.setSystemBarsAppearance(lightBars ? flags : 0, flags);
+            });
+        }
         root.requestApplyInsets();
 
         LinearLayout toolbar = line();
@@ -182,6 +232,7 @@ public final class MainActivity extends Activity {
         storageAccess.setMaxWidth(dp(132));
         var storageSize = new LinearLayout.LayoutParams(WRAP, WRAP);
         storageSize.setMarginStart(dp(6));
+        storageSize.setMarginEnd(dp(6));
         toolbar.addView(storageAccess, storageSize);
         menu = button("⋮", false, this::openMenu);
         menu.setContentDescription("Действия с библиотекой");
@@ -232,11 +283,19 @@ public final class MainActivity extends Activity {
         root.addView(statusBar, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         body.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            boolean wide = right - left >= dp(SPLIT_WIDTH_DP);
-            if (wide != split) {
+            int width = right - left;
+            boolean narrow = width < dp(COMPACT_WIDTH_DP) || getResources().getConfiguration().fontScale >= 1.4f;
+            boolean wide = width >= dp(getResources().getConfiguration().fontScale >= 1.4f ? 880 : SPLIT_WIDTH_DP);
+            if (wide != split || (wide && width != oldRight - oldLeft)) {
                 split = wide;
                 setPanes();
             }
+            if (narrow != compact) {
+                compact = narrow;
+                updateStorageAccess();
+                updateFilterLabel();
+            }
+            if (bottom - top != oldBottom - oldTop) placeSaveAction();
         });
         setPanes();
     }
@@ -254,7 +313,7 @@ public final class MainActivity extends Activity {
         query.setSingleLine(true);
         query.setMinHeight(dp(48));
         query.setPadding(dp(12), 0, dp(12), 0);
-        query.setBackground(shape(R.color.surface, R.color.outline, 10));
+        query.setBackground(inputBackground());
         query.setText(state.search);
         watch(query, value -> {
             state.search = value;
@@ -271,25 +330,34 @@ public final class MainActivity extends Activity {
         panel.addView(filters, new LinearLayout.LayoutParams(MATCH, WRAP));
         queueAction = button("Вшить обложки", true, () -> confirmBatch(null));
         add(panel, queueAction, 0, 6, 12);
+        libraryTools = line();
+        trackCount = label("", 13, R.color.muted, true);
+        libraryTools.addView(trackCount, new LinearLayout.LayoutParams(0, WRAP, 1));
         editOrder = button("Изменить порядок", false, () -> {
             hideKeyboard();
             state.startOrder();
         });
-        add(panel, editOrder, 0, 8, 12);
+        editOrder.setMaxWidth(dp(160));
+        libraryTools.addView(editOrder, new LinearLayout.LayoutParams(WRAP, WRAP));
+        add(panel, libraryTools, 0, 8, 12);
         orderHint = label("Зажмите трек и перетащите. Галочка сохранит новый порядок.", 14, R.color.muted, false);
         add(panel, orderHint, 10, 10, 16);
 
         var stack = new FrameLayout(this);
         trackList = new ListView(this);
-        trackList.setDivider(shape(R.color.outline, 0, 0));
+        trackList.setDivider(shape(R.color.separator, 0, 0));
         trackList.setDividerHeight(dp(1));
         trackList.setPadding(dp(10), 0, dp(10), 0);
         trackList.setClipToPadding(false);
         trackList.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
+        trackList.setDrawSelectorOnTop(true);
+        trackList.setSelector(new RippleDrawable(ColorStateList.valueOf(color(R.color.ripple)), null,
+                shape(R.color.surface, 0, 8)));
         adapter = new TrackAdapter();
         trackList.setAdapter(adapter);
         trackList.setOnItemClickListener((parent, view, position, id) -> {
             if (state.busy || state.orderPreview != null) return;
+            hideKeyboard();
             Workspace.Row row = adapter.getItem(position);
             if (state.detail != null && state.detail.row() == row) state.open(row);
             else confirmDiscard(() -> {
@@ -329,11 +397,20 @@ public final class MainActivity extends Activity {
         detailScroll = new ScrollView(this);
         detailScroll.setFillViewport(true);
         detailScroll.setClipToPadding(false);
-        detailContent = column();
+        detailContent = new CappedColumn();
         detailContent.setPadding(dp(16), dp(14), dp(16), dp(16));
         detailContent.setFocusableInTouchMode(true);
-        detailScroll.addView(detailContent, new ScrollView.LayoutParams(MATCH, WRAP));
+        detailScroll.addView(detailContent, new ScrollView.LayoutParams(MATCH, WRAP, Gravity.CENTER_HORIZONTAL));
         inspector.addView(detailScroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        footerDivider = divider();
+        footerDivider.setVisibility(View.GONE);
+        inspector.addView(footerDivider, new LinearLayout.LayoutParams(MATCH, dp(1)));
+        detailFooter = new CappedColumn();
+        detailFooter.setPadding(dp(16), dp(8), dp(16), dp(8));
+        detailFooter.setVisibility(View.GONE);
+        var footerSize = new LinearLayout.LayoutParams(MATCH, WRAP);
+        footerSize.gravity = Gravity.CENTER_HORIZONTAL;
+        inspector.addView(detailFooter, footerSize);
     }
 
     private boolean dragTrack(DragEvent event) {
@@ -389,8 +466,9 @@ public final class MainActivity extends Activity {
         if (trackList.getVisibility() == View.VISIBLE && library.getVisibility() == View.VISIBLE) rememberListPosition();
         boolean editing = state.orderPreview != null;
         boolean twoPanes = split && !editing;
-        library.setLayoutParams(new LinearLayout.LayoutParams(twoPanes ? 0 : MATCH, MATCH, twoPanes ? 1f : 0));
-        details.setLayoutParams(new LinearLayout.LayoutParams(split ? 0 : MATCH, MATCH, split ? 1.08f : 0));
+        int libraryWidth = Math.max(dp(300), Math.min(dp(460), Math.round(body.getWidth() * 0.41f)));
+        library.setLayoutParams(new LinearLayout.LayoutParams(twoPanes ? libraryWidth : MATCH, MATCH));
+        details.setLayoutParams(new LinearLayout.LayoutParams(twoPanes ? 0 : MATCH, MATCH, twoPanes ? 1f : 0));
         library.setVisibility(editing || split || !state.showDetail ? View.VISIBLE : View.GONE);
         details.setVisibility(!editing && (split || state.showDetail) ? View.VISIBLE : View.GONE);
         back.setVisibility(editing || (!split && state.showDetail) ? View.VISIBLE : View.GONE);
@@ -425,6 +503,7 @@ public final class MainActivity extends Activity {
         editOrder.setVisibility(!editing && state.filter == 0 && state.search.trim().isEmpty() && state.rows.size() > 1
                 ? View.VISIBLE : View.GONE);
         editOrder.setEnabled(!state.busy);
+        libraryTools.setVisibility(!editing && !state.rows.isEmpty() ? View.VISIBLE : View.GONE);
         boolean sectionChanged = shownFilter != state.filter || !state.search.equals(shownQuery);
         if (seenList != state.listRevision || sectionChanged) {
             if (!sectionChanged) rememberListPosition();
@@ -435,8 +514,8 @@ public final class MainActivity extends Activity {
             adapter.notifyDataSetChanged();
             if (!adapter.rows.isEmpty()) trackList.setSelectionFromTop(
                     Math.min(state.listIndex, adapter.rows.size() - 1), state.listOffset);
-            section.setContentDescription("Разделы. " + Workspace.FILTERS[state.filter]);
-            section.setText(state.filter == 0 ? "Разделы" : Workspace.FILTERS[state.filter]);
+            updateFilterLabel();
+            trackCount.setText(getString(R.string.track_count, adapter.rows.size()));
             emptyText.setText(state.rows.isEmpty() ? "Выберите папку или файлы с музыкой" : "В этом разделе нет треков по вашему запросу");
         }
         if (seenDetail != state.detailRevision || builtTab != tab) renderDetail();
@@ -474,10 +553,15 @@ public final class MainActivity extends Activity {
         storageAccess.setVisibility(available ? View.VISIBLE : View.GONE);
         if (!available) return;
         boolean allowed = DocumentTimes.hasFullAccess();
-        storageAccess.setText(allowed ? "Доступ ✓" : "Доступ к файлам");
+        storageAccess.setText(allowed ? "Доступ ✓" : compact ? "Доступ" : "Доступ к файлам");
         storageAccess.setContentDescription(allowed ? "Доступ к файлам включён. Открыть настройки"
                 : "Доступ к файлам. Открыть настройки");
         storageAccess.setEnabled(!state.busy);
+    }
+
+    private void updateFilterLabel() {
+        section.setContentDescription("Фильтр. " + Workspace.FILTERS[state.filter]);
+        section.setText(compact || state.filter == 0 ? "Фильтр" : Workspace.FILTERS[state.filter]);
     }
 
     private void stateMessage() {
@@ -501,7 +585,11 @@ public final class MainActivity extends Activity {
         renderedRow = row;
         builtTab = tab;
         detailActions.clear();
+        detailSave = null;
         detailContent.removeAllViews();
+        detailFooter.removeAllViews();
+        detailFooter.setVisibility(View.GONE);
+        footerDivider.setVisibility(View.GONE);
         if (data == null) {
             add(detailContent, label("Выберите трек в библиотеке", 17, R.color.muted, false), 12, 0, 0);
             return;
@@ -509,18 +597,28 @@ public final class MainActivity extends Activity {
 
         String title = data.tags().fields().optString("title");
         TextView trackTitle = label(title.isEmpty() ? row.track.name() : title, 23, R.color.text, true);
+        trackTitle.setMaxLines(3);
+        trackTitle.setEllipsize(TextUtils.TruncateAt.END);
         if (Build.VERSION.SDK_INT >= 28) trackTitle.setAccessibilityHeading(true);
         add(detailContent, trackTitle, 0, 3, 0);
-        String date = row.modified > 0 ? " · " + DateFormat.getDateTimeInstance(DateFormat.SHORT,
-                DateFormat.SHORT).format(new Date(row.modified)) : "";
-        add(detailContent, label(row.track.name() + date, 13, R.color.muted, false), 0, 12, 0);
+        TextView filename = label(row.track.name(), 13, R.color.muted, false);
+        filename.setMaxLines(2);
+        filename.setEllipsize(TextUtils.TruncateAt.END);
+        add(detailContent, filename, 0, 3, 0);
+        if (row.modified > 0) {
+            String modified = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                    .format(new Date(row.modified));
+            add(detailContent, label("Дата изменения · " + modified, 12, R.color.muted, false), 0, 12, 0);
+        }
         if (data.readFailure() != null) {
-            add(detailContent, label(data.readFailure(), 15, R.color.accent, false), 0, 12, 0);
+            add(detailContent, label(data.readFailure(), 15, R.color.error, false), 0, 12, 0);
             showBackupAction(data);
             action("Открыть заново", false, state::refreshTrack);
             return;
         }
         LinearLayout tabs = line();
+        tabs.setBackground(shape(R.color.background, R.color.separator, 14));
+        tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
         Button tagTab = button("Теги", tab == 0, () -> setTab(0));
         Button coverTab = button("Обложка", tab == 1, () -> setTab(1));
         tagTab.setSelected(tab == 0);
@@ -530,7 +628,7 @@ public final class MainActivity extends Activity {
         tabs.addView(tagTab, tabSize);
         tabs.addView(coverTab, new LinearLayout.LayoutParams(0, WRAP, 1));
         add(detailContent, tabs, 0, 14, 0);
-        if (row.error != null) add(detailContent, label(row.error, 14, R.color.accent, false), 0, 10, 0);
+        if (row.error != null) add(detailContent, label(row.error, 14, R.color.error, false), 0, 10, 0);
         if (tab == 0) showTags(data);
         else showCover(data);
         detailScroll.post(() -> detailScroll.scrollTo(0, previousScroll));
@@ -545,34 +643,62 @@ public final class MainActivity extends Activity {
             add(detailContent, label(state.chosenEdition.name() + " · " + state.chosenEdition.provider().label,
                     14, R.color.accent, false), 0, 10, 0);
         }
-        for (int index = 0; index < Workspace.FIELDS.length; index++) {
+        addTagGroup("Трек и участники", 0, 1, 7);
+        addTagGroup("Альбом и нумерация", 2, 3, 4, 5, 6);
+        action("Очистить текст тегов", false, state::clean);
+        action("Заполнить из имени файла", false, this::fillFromFilename);
+        boolean writable = data.row().track.writable();
+        if (writable) action("Сохранить копию", false, this::export);
+        showBackupAction(data);
+        action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
+        detailSave = button(writable ? "Сохранить теги" : "Сохранить копию", true, () -> {
+            hideKeyboard();
+            if (writable) state.save(null, false);
+            else export();
+        });
+        detailActions.add(detailSave);
+        placeSaveAction();
+    }
+
+    private void placeSaveAction() {
+        if (detailSave == null) return;
+        boolean pinned = !keyboardVisible && body.getHeight() >= dp(230);
+        LinearLayout target = pinned ? detailFooter : detailContent;
+        if (detailSave.getParent() != target) {
+            if (detailSave.getParent() instanceof ViewGroup parent) parent.removeView(detailSave);
+            add(target, detailSave, 0, 0, 0);
+        }
+        detailFooter.setVisibility(pinned ? View.VISIBLE : View.GONE);
+        footerDivider.setVisibility(pinned ? View.VISIBLE : View.GONE);
+    }
+
+    private void addTagGroup(String heading, int... indices) {
+        var group = column();
+        group.setPadding(dp(14), dp(12), dp(14), dp(4));
+        group.setBackground(shape(R.color.surface, R.color.separator, 14));
+        TextView title = label(heading, 16, R.color.text, true);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+        add(group, title, 0, 9, 0);
+        for (int index : indices) {
             String field = Workspace.FIELDS[index];
             var editor = new EditText(this);
             editor.setId(View.generateViewId());
             TextView fieldLabel = label(Workspace.LABELS[index], 13, R.color.muted, true);
             fieldLabel.setLabelFor(editor.getId());
-            add(detailContent, fieldLabel, 0, 4, 0);
+            add(group, fieldLabel, 0, 4, 0);
             editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
             editor.setTextSize(16);
             editor.setTextColor(color(R.color.text));
             editor.setMinHeight(dp(48));
             editor.setMaxLines(4);
             editor.setPadding(dp(12), dp(8), dp(12), dp(8));
-            editor.setBackground(shape(R.color.background, R.color.outline, 9));
+            editor.setBackground(inputBackground());
             editor.setText(state.draft.optString(field));
             watch(editor, value -> Workspace.put(state.draft, field, value));
             detailActions.add(editor);
-            add(detailContent, editor, 0, 11, 0);
+            add(group, editor, 0, 10, 0);
         }
-        action("Очистить текст тегов", false, state::clean);
-        action("Заполнить из имени файла", false, this::fillFromFilename);
-        if (data.row().track.writable()) action("Сохранить теги", true, () -> {
-            hideKeyboard();
-            state.save(null, false);
-        });
-        action("Сохранить копию", !data.row().track.writable(), this::export);
-        showBackupAction(data);
-        action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
+        add(detailContent, group, 0, 12, 0);
     }
 
     private void showBackupAction(Workspace.Detail data) {
@@ -598,36 +724,46 @@ public final class MainActivity extends Activity {
 
     private void showCover(Workspace.Detail data) {
         action("Найти обложки по релизам", true, () -> searchCatalog(true));
+        action("Выбрать изображение", false, this::chooseImageSource);
         if (state.chosenEdition != null) {
             action("Обложка выбранного релиза", false, () -> openEditionCover(state.chosenEdition));
         }
         if (!state.candidates.isEmpty()) {
             action("Найденные обложки · " + state.candidates.size(), false, this::showCoverOptions);
         }
-        add(detailContent, label(data.tags().hasCover() ? "Встроенная обложка" : "Встроенной обложки нет", 16,
-                R.color.text, true), 0, 10, 0);
-        image(data.tags().preview(), "Встроенная обложка", 148);
         if (state.queued != null) {
+            LinearLayout pendingCover = artworkCard(R.color.highlight);
             Documents.Artwork pending = state.queued.artwork();
-            add(detailContent, label("Новая обложка", 17, R.color.accent, true), 8, 8, 0);
-            image(state.queued.preview(), "Предпросмотр новой обложки", 148);
+            add(pendingCover, label("Новая обложка", 17, R.color.text, true), 0, 8, 0);
+            image(pendingCover, state.queued.preview(), "Предпросмотр новой обложки");
             String format = "image/png".equals(pending.mime()) ? "PNG" : "JPEG";
-            add(detailContent, label(pending.width() + " × " + pending.height() + " · " + format, 13,
+            add(pendingCover, label(pending.width() + " × " + pending.height() + " · " + format, 13,
                     R.color.muted, false), 0, 6, 0);
             boolean stale = !state.queued.artwork().signature().equals(data.tags().signature());
             if (stale) {
-                add(detailContent, label("Файл изменился. Выберите обложку заново.", 14, R.color.muted, false), 0, 8, 0);
+                add(pendingCover, label("Файл изменился. Выберите обложку заново.", 14, R.color.error, false), 0, 8, 0);
             } else if (data.row().track.writable()) {
-                action(data.tags().hasCover() ? "Заменить обложку" : "Вшить обложку", true,
+                detailAction(pendingCover, data.tags().hasCover() ? "Заменить обложку" : "Вшить обложку", true,
                         () -> confirmCoverWrite(data));
             } else {
-                action("Сохранить копию с обложкой", true, this::export);
+                detailAction(pendingCover, "Сохранить копию с обложкой", true, this::export);
             }
-            action("Убрать из очереди", false, () -> state.removeQueue(data.row()));
+            detailAction(pendingCover, "Убрать из очереди", false, () -> state.removeQueue(data.row()));
         }
-        action("Выбрать изображение", state.queued == null, this::chooseImageSource);
+        LinearLayout currentCover = artworkCard(R.color.surface);
+        add(currentCover, label(data.tags().hasCover() ? "Встроенная обложка" : "Встроенной обложки нет",
+                16, R.color.text, true), 0, 0, 0);
+        image(currentCover, data.tags().preview(), "Встроенная обложка");
         action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
         showBackupAction(data);
+    }
+
+    private LinearLayout artworkCard(int background) {
+        var card = column();
+        card.setBackground(shape(background, R.color.separator, 14));
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        add(detailContent, card, 4, 8, 0);
+        return card;
     }
 
     private void searchCatalog(boolean covers) {
@@ -672,6 +808,9 @@ public final class MainActivity extends Activity {
         input.setTextColor(color(R.color.text));
         input.setTextSize(16);
         input.setSingleLine(true);
+        input.setMinHeight(dp(48));
+        input.setPadding(dp(12), 0, dp(12), 0);
+        input.setBackground(inputBackground());
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(250)});
         input.setText(value);
         add(form, input, 0, 10, 0);
@@ -686,13 +825,22 @@ public final class MainActivity extends Activity {
         for (ReleaseCatalog.Edition edition : state.releases) {
             var card = line();
             card.setPadding(dp(14), dp(12), dp(14), dp(12));
-            card.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff),
-                    shape(R.color.background, R.color.outline, 12), null));
+            card.setBackground(new RippleDrawable(ColorStateList.valueOf(color(R.color.ripple)),
+                    shape(R.color.background, R.color.outline, 14), null));
             var info = column();
             String metadata = editionMetadata(edition);
             String warning = editionWarning(edition);
-            add(info, label(edition.provider().label, 12, R.color.accent, true), 0, 3, 0);
+            String duration = editionDuration(edition);
+            var source = line();
+            source.addView(label(edition.provider().label, 12, R.color.accent, true),
+                    new LinearLayout.LayoutParams(0, WRAP, 1));
+            if (!duration.isEmpty()) source.addView(label(duration, 12, R.color.muted, true));
+            add(info, source, 0, 4, 0);
             add(info, label(edition.name(), 17, R.color.text, true), 0, 0, 0);
+            String track = edition.trackTitle();
+            if (!track.isEmpty() && !track.equalsIgnoreCase(edition.name())) {
+                add(info, label("Трек · " + track, 13, R.color.muted, false), 5, 0, 0);
+            }
             if (!metadata.isEmpty()) add(info, label(metadata, 13, R.color.muted, false), 5, 0, 0);
             if (!warning.isEmpty()) add(info, label(warning, 13, R.color.accent, false), 5, 0, 0);
             info.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
@@ -703,7 +851,9 @@ public final class MainActivity extends Activity {
             card.addView(arrow, new LinearLayout.LayoutParams(dp(26), WRAP));
             card.setFocusable(true);
             String description = edition.name() + ". " + edition.provider().label;
+            if (!track.isEmpty() && !track.equalsIgnoreCase(edition.name())) description += ". Трек " + track;
             if (!metadata.isEmpty()) description += ". " + metadata;
+            if (!duration.isEmpty()) description += ". " + duration;
             if (!warning.isEmpty()) description += ". " + warning;
             card.setContentDescription(description);
             card.setAccessibilityDelegate(new View.AccessibilityDelegate() {
@@ -736,14 +886,22 @@ public final class MainActivity extends Activity {
         if (!edition.country().isEmpty()) parts.add(edition.country().equals("XW") ? "Весь мир" : edition.country());
         if (!edition.format().isEmpty()) parts.add(edition.format());
         if (!edition.official()) parts.add("Неофициальное издание");
-        long length = Math.round(edition.length() / 1000.0);
-        if (length > 0) parts.add(String.format(Locale.getDefault(), "%d:%02d", length / 60, length % 60));
         return String.join(" · ", parts);
     }
 
+    private String editionDuration(ReleaseCatalog.Edition edition) {
+        return formatDuration(edition.length());
+    }
+
+    private static String formatDuration(long millis) {
+        long seconds = Math.round(millis / 1000.0);
+        return seconds <= 0 ? "" : String.format(Locale.getDefault(), "%d:%02d", seconds / 60, seconds % 60);
+    }
+
     private String editionWarning(ReleaseCatalog.Edition edition) {
-        return ReleaseCatalog.durationDiffers(Math.round(state.detail.tags().duration() * 1000), edition.length())
-                ? "Длительность отличается" : "";
+        long local = Math.round(state.detail.tags().duration() * 1000);
+        return ReleaseCatalog.durationDiffers(local, edition.length())
+                ? "Длительность отличается · в файле " + formatDuration(local) : "";
     }
 
     private void showReleasePreview(ReleaseCatalog.Choice choice) {
@@ -763,11 +921,14 @@ public final class MainActivity extends Activity {
         var dialog = new AlertDialog.Builder(this).setTitle(choice.edition().name())
                 .setView(editionScroll(content))
                 .setNegativeButton("Назад", (view, which) -> showReleaseOptions())
-                .setNeutralButton("Обложка", (view, which) -> openEditionCover(choice.edition()))
                 .setPositiveButton("Заполнить теги", (view, which) -> {
                     setTab(0);
                     state.useRelease(choice);
-                });
+                }).create();
+        add(content, button("Обложка этого релиза", false, () -> {
+            dialog.dismiss();
+            openEditionCover(choice.edition());
+        }), 8, 0, 0);
         dialog.show();
     }
 
@@ -795,7 +956,8 @@ public final class MainActivity extends Activity {
             thumbnail.setImageBitmap(candidate.preview());
             thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
             thumbnail.setContentDescription("Обложка издания «" + edition.name() + "»");
-            row.addView(thumbnail, new LinearLayout.LayoutParams(dp(84), dp(84)));
+            int thumbnailSize = dp(compact ? 64 : 84);
+            row.addView(thumbnail, new LinearLayout.LayoutParams(thumbnailSize, thumbnailSize));
             var info = column();
             var infoSize = new LinearLayout.LayoutParams(0, WRAP, 1);
             infoSize.setMarginStart(dp(12));
@@ -828,12 +990,16 @@ public final class MainActivity extends Activity {
     }
 
     private void action(String text, boolean primary, Runnable handler) {
-        Button button = button(text, primary, handler);
-        detailActions.add(button);
-        add(detailContent, button, 0, 7, 0);
+        detailAction(detailContent, text, primary, handler);
     }
 
-    private void image(Bitmap bitmap, String description, int size) {
+    private void detailAction(LinearLayout parent, String text, boolean primary, Runnable handler) {
+        Button button = button(text, primary, handler);
+        detailActions.add(button);
+        add(parent, button, 0, 7, 0);
+    }
+
+    private void image(LinearLayout parent, Bitmap bitmap, String description) {
         if (bitmap == null) return;
         var view = new ImageView(this);
         view.setImageBitmap(bitmap);
@@ -841,9 +1007,11 @@ public final class MainActivity extends Activity {
         view.setScaleType(ImageView.ScaleType.FIT_CENTER);
         view.setBackground(shape(R.color.background, R.color.outline, 10));
         view.setClipToOutline(true);
-        var params = new LinearLayout.LayoutParams(dp(size), dp(size));
-        params.bottomMargin = dp(12);
-        detailContent.addView(view, params);
+        int size = dp(compact ? 144 : 176);
+        var params = new LinearLayout.LayoutParams(size, size);
+        params.gravity = Gravity.CENTER_HORIZONTAL;
+        params.setMargins(0, dp(8), 0, dp(10));
+        parent.addView(view, params);
     }
 
     private void setTab(int tab) {
@@ -874,6 +1042,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             entries.add(0, 8, 5, "Доступ ко всем файлам");
         }
+        entries.add(0, 9, 6, "Тема оформления");
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case FOLDER, FILES -> chooseAudio(item.getItemId());
@@ -881,11 +1050,24 @@ public final class MainActivity extends Activity {
                 case 6 -> confirmBatch(null);
                 case 7 -> state.showBackups();
                 case 8 -> openStorageSettings(null);
+                case 9 -> showThemeOptions();
                 default -> { return false; }
             }
             return true;
         });
         popup.show();
+    }
+
+    private void showThemeOptions() {
+        SharedPreferences preferences = appearance(this);
+        int selected = Math.max(0, Math.min(THEMES.length - 1, preferences.getInt(NIGHT_MODE, 0)));
+        new AlertDialog.Builder(this).setTitle("Тема оформления")
+                .setSingleChoiceItems(THEMES, selected, (dialog, choice) -> {
+                    dialog.dismiss();
+                    if (choice == selected) return;
+                    preferences.edit().putInt(NIGHT_MODE, choice).apply();
+                    recreate();
+                }).setNegativeButton("Закрыть", null).show();
     }
 
     private void showStorageAccess(Workspace.StorageRequest request) {
@@ -1139,7 +1321,7 @@ public final class MainActivity extends Activity {
 
     private View divider() {
         var view = new View(this);
-        view.setBackgroundColor(color(R.color.outline));
+        view.setBackgroundColor(color(R.color.separator));
         return view;
     }
 
@@ -1163,9 +1345,11 @@ public final class MainActivity extends Activity {
         view.setPadding(dp(10), dp(4), dp(10), dp(4));
         int[][] states = {{-android.R.attr.state_enabled}, {}};
         view.setTextColor(new ColorStateList(states,
-                new int[]{color(R.color.muted), color(primary ? R.color.accent_text : R.color.text)}));
-        view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), shape(
-                primary ? R.color.accent : R.color.surface, primary ? 0 : R.color.outline, 9), null));
+                new int[]{color(R.color.disabled), color(primary ? R.color.accent_text : R.color.text)}));
+        var background = new StateListDrawable();
+        background.addState(new int[]{-android.R.attr.state_enabled}, shape(R.color.background, R.color.separator, 11));
+        background.addState(new int[0], shape(primary ? R.color.accent : R.color.surface, primary ? 0 : R.color.outline, 11));
+        view.setBackground(new RippleDrawable(ColorStateList.valueOf(color(R.color.ripple)), background, null));
         view.setStateListAnimator(null);
         view.setOnClickListener(clicked -> onClick.run());
         return view;
@@ -1179,6 +1363,13 @@ public final class MainActivity extends Activity {
         return background;
     }
 
+    private StateListDrawable inputBackground() {
+        var background = new StateListDrawable();
+        background.addState(new int[]{android.R.attr.state_focused}, shape(R.color.surface, R.color.accent, 10));
+        background.addState(new int[0], shape(R.color.surface, R.color.outline, 10));
+        return background;
+    }
+
     private static void watch(EditText view, Consumer<String> callback) {
         view.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -1189,6 +1380,22 @@ public final class MainActivity extends Activity {
 
     private int color(int resource) { return getColor(resource); }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+
+    private final class CappedColumn extends LinearLayout {
+        CappedColumn() {
+            super(MainActivity.this);
+            setOrientation(VERTICAL);
+        }
+
+        @Override
+        protected void onMeasure(int width, int height) {
+            int cap = dp(720);
+            if (MeasureSpec.getMode(width) != MeasureSpec.UNSPECIFIED && MeasureSpec.getSize(width) > cap) {
+                width = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.EXACTLY);
+            }
+            super.onMeasure(width, height);
+        }
+    }
 
     private final class TrackAdapter extends BaseAdapter {
         List<Workspace.Row> rows = new ArrayList<>();
@@ -1267,10 +1474,12 @@ public final class MainActivity extends Activity {
             coverStatus.setText(row.error != null ? "Ошибка" : state.cover(row) != null ? "В очереди"
                     : row.tags == null ? "Ожидает проверки" : row.tags.hasCover() ? "С обложкой"
                     : row.noCandidate ? "Обложка не найдена" : "Без обложки");
+            coverStatus.setTextColor(color(row.error != null ? R.color.error
+                    : state.cover(row) != null ? R.color.accent : R.color.muted));
             dragHandle.setVisibility(editing ? View.VISIBLE : View.GONE);
             coverStatus.setVisibility(editing ? View.GONE : View.VISIBLE);
             setBackgroundColor(draggedTrack == row || (!editing && state.detail != null && state.detail.row() == row)
-                    ? color(R.color.surface) : color(R.color.background));
+                    ? color(R.color.highlight) : color(R.color.background));
         }
     }
 }

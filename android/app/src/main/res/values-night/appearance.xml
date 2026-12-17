@@ -1,0 +1,17 @@
+<resources>
+    <style name="Theme.TagCleaner.Platform" parent="android:style/Theme.Material.NoActionBar" />
+    <style name="Theme.TagCleaner.DialogPlatform" parent="android:style/Theme.Material.Dialog.Alert" />
+    <color name="background">#181719</color>
+    <color name="surface">#232125</color>
+    <color name="outline">#766C70</color>
+    <color name="separator">#393439</color>
+    <color name="text">#F8F1EB</color>
+    <color name="muted">#CBBEB6</color>
+    <color name="disabled">#A49790</color>
+    <color name="accent">#FFB58C</color>
+    <color name="accent_text">#34190B</color>
+    <color name="highlight">#3A2924</color>
+    <color name="ripple">#30FFB58C</color>
+    <color name="error">#FFB4AF</color>
+    <bool name="light_system_bars">false</bool>
+</resources>

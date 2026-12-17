@@ -1,0 +1,16 @@
+<resources>
+    <color name="background">#F7F4F0</color>
+    <color name="surface">#FFFCFA</color>
+    <color name="outline">#938278</color>
+    <color name="separator">#E4DAD3</color>
+    <color name="text">#251E1A</color>
+    <color name="muted">#62544C</color>
+    <color name="disabled">#756B64</color>
+    <color name="accent">#98421E</color>
+    <color name="accent_text">#FFFFFF</color>
+    <color name="highlight">#F7E5D9</color>
+    <color name="ripple">#2898421E</color>
+    <color name="error">#A12F30</color>
+    <color name="legacy_navigation">#181719</color>
+    <bool name="light_system_bars">true</bool>
+</resources>
