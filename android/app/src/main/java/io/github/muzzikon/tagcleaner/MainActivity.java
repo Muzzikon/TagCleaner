@@ -3,6 +3,7 @@ package io.github.muzzikon.tagcleaner;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
@@ -74,6 +75,7 @@ public final class MainActivity extends Activity {
     private static Workspace session;
     private Workspace state;
     private AlertDialog coverPreviewDialog;
+    private Dialog fullscreenCoverDialog;
     private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters, libraryTools;
     private FrameLayout details;
     private ScrollView detailScroll;
@@ -175,6 +177,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (fullscreenCoverDialog != null) fullscreenCoverDialog.dismiss();
         if (coverPreviewDialog != null) coverPreviewDialog.dismiss();
         playbackHandler.removeCallbacks(playbackTick);
         player.release();
@@ -816,7 +819,6 @@ public final class MainActivity extends Activity {
             add(detailContent, label(data.readFailure(), 15, R.color.error, false), 0, 12, 0);
             action("Распознать по звуку", false, () -> state.recognizeAudio(Collections.singletonList(data.row())));
             showBackupAction(data);
-            action("Открыть заново", false, state::refreshTrack);
             return;
         }
         LinearLayout tabs = line();
@@ -860,7 +862,6 @@ public final class MainActivity extends Activity {
         });
         if (data.row().track.writable()) action("Сохранить копию", false, () -> export(false));
         showBackupAction(data);
-        action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
     }
 
     private void addTagGroup(String heading, int... indices) {
@@ -1032,6 +1033,18 @@ public final class MainActivity extends Activity {
     }
 
     private void showCover(Workspace.Detail data) {
+        LinearLayout currentCover = artworkCard(R.color.surface);
+        add(currentCover, label(data.tags().hasCover() ? "Встроенная обложка" : "Встроенной обложки нет",
+                16, R.color.text, true), 0, 3, 0);
+        Documents.EmbeddedCover embedded = data.tags().coverImage();
+        if (embedded != null) {
+            String dimensions = coverDimensions(embedded.width(), embedded.height());
+            add(currentCover, label(dimensions, 14, R.color.muted, true), 0, 0, 0);
+            image(currentCover, embedded.bitmap(), "Встроенная обложка", dimensions);
+        }
+        if (data.tags().hasCover() && (embedded == null || embedded.bitmap() == null)) {
+            add(currentCover, label("Не удалось отобразить изображение", 13, R.color.muted, false), 5, 0, 0);
+        }
         action("Найти обложки по релизам", true, () -> searchCatalog(true));
         action("Выбрать изображение", false, this::chooseImageSource);
         if (state.chosenEdition != null) {
@@ -1043,9 +1056,9 @@ public final class MainActivity extends Activity {
         if (state.queued != null) {
             LinearLayout pendingCover = artworkCard(R.color.highlight);
             Documents.Artwork pending = state.queued.artwork();
-            add(pendingCover, label("Новая обложка", 17, R.color.text, true), 0, 8, 0);
-            image(pendingCover, state.queued.preview(), "Предпросмотр новой обложки");
-            add(pendingCover, label(coverSize(pending), 13, R.color.muted, false), 0, 6, 0);
+            add(pendingCover, label("Новая обложка", 17, R.color.text, true), 0, 3, 0);
+            add(pendingCover, label(coverSize(pending), 14, R.color.muted, true), 0, 0, 0);
+            image(pendingCover, state.queued.preview(), "Новая обложка", coverSize(pending));
             boolean stale = !state.queued.artwork().signature().equals(data.tags().signature());
             if (stale) {
                 add(pendingCover, label("Файл изменился. Выберите обложку заново.", 14, R.color.error, false), 0, 8, 0);
@@ -1056,11 +1069,6 @@ public final class MainActivity extends Activity {
             }
             detailAction(pendingCover, "Убрать из очереди", false, () -> state.removeQueue(data.row()));
         }
-        LinearLayout currentCover = artworkCard(R.color.surface);
-        add(currentCover, label(data.tags().hasCover() ? "Встроенная обложка" : "Встроенной обложки нет",
-                16, R.color.text, true), 0, 0, 0);
-        image(currentCover, data.tags().preview(), "Встроенная обложка");
-        action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
         showBackupAction(data);
     }
 
@@ -1292,7 +1300,7 @@ public final class MainActivity extends Activity {
         var content = column();
         add(content, label(coverSize(preview.artwork()), 17, R.color.text, true), 0, 3, 0);
         add(content, label("Размер для записи", 13, R.color.muted, false), 0, 8, 0);
-        image(content, preview.preview(), "Предпросмотр обложки");
+        image(content, preview.preview(), "Предпросмотр обложки", coverSize(preview.artwork()));
         coverPreviewDialog = new AlertDialog.Builder(this).setTitle("Предпросмотр обложки")
                 .setView(editionScroll(content))
                 .setNegativeButton("Отмена", (window, which) -> state.discardCoverPreview())
@@ -1331,19 +1339,84 @@ public final class MainActivity extends Activity {
         add(parent, button, 0, 7, 0);
     }
 
-    private void image(LinearLayout parent, Bitmap bitmap, String description) {
+    private void image(LinearLayout parent, Bitmap bitmap, String description, String dimensions) {
         if (bitmap == null) return;
+        var frame = new FrameLayout(this);
+        frame.setContentDescription(description + ". Открыть на весь экран");
+        frame.setFocusable(true);
+        frame.setOnClickListener(view -> showFullscreenCover(bitmap, description, dimensions));
+        if (Build.VERSION.SDK_INT >= 26) frame.setTooltipText("На весь экран");
         var view = new ImageView(this);
         view.setImageBitmap(bitmap);
-        view.setContentDescription(description);
+        view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         view.setScaleType(ImageView.ScaleType.FIT_CENTER);
         view.setBackground(shape(R.color.background, R.color.outline, 10));
         view.setClipToOutline(true);
+        frame.addView(view, new FrameLayout.LayoutParams(MATCH, MATCH));
+        var expand = new ImageView(this);
+        expand.setImageResource(R.drawable.ic_expand_cover);
+        expand.setImageTintList(ColorStateList.valueOf(color(R.color.text)));
+        expand.setBackground(shape(R.color.surface, R.color.outline, 8));
+        expand.setPadding(dp(7), dp(7), dp(7), dp(7));
+        expand.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        var expandSize = new FrameLayout.LayoutParams(dp(32), dp(32), Gravity.BOTTOM | Gravity.END);
+        expandSize.setMargins(dp(6), dp(6), dp(6), dp(6));
+        frame.addView(expand, expandSize);
         int size = dp(compact ? 144 : 176);
         var params = new LinearLayout.LayoutParams(size, size);
         params.gravity = Gravity.CENTER_HORIZONTAL;
         params.setMargins(0, dp(8), 0, dp(10));
-        parent.addView(view, params);
+        parent.addView(frame, params);
+    }
+
+    private void showFullscreenCover(Bitmap bitmap, String title, String dimensions) {
+        if (fullscreenCoverDialog != null) return;
+        var dialog = new Dialog(this, R.style.Theme_TagCleaner);
+        fullscreenCoverDialog = dialog;
+        var content = column();
+        content.setBackgroundColor(color(R.color.background));
+
+        var toolbar = line();
+        toolbar.setPadding(dp(16), dp(6), dp(8), dp(6));
+        var info = column();
+        add(info, label(title, 17, R.color.text, true), 0, 2, 0);
+        add(info, label(dimensions, 13, R.color.muted, false), 0, 0, 0);
+        toolbar.addView(info, new LinearLayout.LayoutParams(0, WRAP, 1));
+        Button close = button("×", false, dialog::dismiss);
+        close.setTextSize(24);
+        close.setContentDescription("Закрыть просмотр обложки");
+        toolbar.addView(close, new LinearLayout.LayoutParams(dp(48), WRAP));
+        content.addView(toolbar, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        var image = new ImageView(this);
+        image.setImageBitmap(bitmap);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setContentDescription(title + ". " + dimensions);
+        var imageSize = new LinearLayout.LayoutParams(MATCH, 0, 1);
+        imageSize.setMargins(dp(8), dp(4), dp(8), dp(8));
+        content.addView(image, imageSize);
+
+        dialog.setContentView(content);
+        dialog.setOnDismissListener(window -> fullscreenCoverDialog = null);
+        dialog.show();
+        var window = dialog.getWindow();
+        if (window != null) {
+            window.setLayout(MATCH, MATCH);
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(false);
+                content.setOnApplyWindowInsetsListener((view, insets) -> {
+                    var padding = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    view.setPadding(padding.left, padding.top, padding.right, padding.bottom);
+                    return insets;
+                });
+                int flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                var controller = window.getInsetsController();
+                if (controller != null) controller.setSystemBarsAppearance(
+                        getResources().getBoolean(R.bool.light_system_bars) ? flags : 0, flags);
+                content.requestApplyInsets();
+            }
+        }
     }
 
     private void setTab(int tab) {
@@ -1379,6 +1452,9 @@ public final class MainActivity extends Activity {
             entries.add(0, 8, 5, "Доступ ко всем файлам");
         }
         entries.add(0, 9, 6, "Тема оформления");
+        if (state.detail != null && (state.showDetail || split)) {
+            entries.add(0, 10, 7, "Перечитать файл");
+        }
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case FOLDER, FILES -> chooseAudio(item.getItemId());
@@ -1387,6 +1463,7 @@ public final class MainActivity extends Activity {
                 case 7 -> state.showBackups();
                 case 8 -> openStorageSettings(null);
                 case 9 -> showThemeOptions();
+                case 10 -> confirmDiscard(state::refreshTrack);
                 default -> { return false; }
             }
             return true;

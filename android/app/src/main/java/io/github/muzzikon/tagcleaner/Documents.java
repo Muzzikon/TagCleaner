@@ -35,6 +35,7 @@ import java.util.function.BooleanSupplier;
 
 final class Documents {
     static final int IMAGE_LIMIT = 16 * 1024 * 1024;
+    static final int COVER_PREVIEW_EDGE = 2048;
     private static final String AUDIO_EXTENSIONS = "|mp3|flac|m4a|mp4|ogg|opus|wav|aiff|aif|";
     private static final String[] FILE_COLUMNS = {
             Document.COLUMN_DISPLAY_NAME, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS
@@ -45,7 +46,8 @@ final class Documents {
     };
 
     record Track(Uri uri, String name, long modified, boolean writable) {}
-    record Tags(JSONObject fields, double duration, boolean hasCover, String signature, long modified, Bitmap preview) {}
+    record Tags(JSONObject fields, double duration, boolean hasCover, String signature, long modified, EmbeddedCover coverImage) {}
+    record EmbeddedCover(Bitmap bitmap, int width, int height) {}
     record Artwork(File file, String mime, int width, int height, String signature) {}
     record CatalogPreview(Bitmap bitmap, int width, int height) {}
     record BackupStats(int count, long bytes) {}
@@ -157,9 +159,9 @@ final class Documents {
                 try (ParcelFileDescriptor descriptor = open(track.uri(), "r")) {
                     var data = new JSONObject(engine.callAttr("inspect", descriptor.getFd(), track.name(),
                             image == null ? "" : image.getPath()).toString());
-                    Bitmap bitmap = image == null || image.length() == 0 ? null : preview(image, 512);
+                    EmbeddedCover cover = image == null || image.length() == 0 ? null : embeddedCover(image);
                     return new Tags(data.getJSONObject("tags"), data.getDouble("duration"),
-                            data.getBoolean("cover"), data.getString("signature"), data.getLong("modified"), bitmap);
+                            data.getBoolean("cover"), data.getString("signature"), data.getLong("modified"), cover);
                 } catch (PyException error) {
                     String message = error.getMessage();
                     if (attempt >= 3 || message == null || !message.endsWith("Файл изменился во время чтения.")) {
@@ -192,10 +194,10 @@ final class Documents {
             if (cursor == null || !cursor.moveToFirst() || (cursor.getInt(2) & Document.FLAG_SUPPORTS_RENAME) == 0) {
                 throw new IOException("Хранилище не разрешает переименование этого файла.");
             }
-            if (!track.name().equals(cursor.getString(0))) throw new IOException("Имя файла изменилось. Откройте трек заново.");
+            if (!track.name().equals(cursor.getString(0))) throw new IOException("Имя файла изменилось. Пересканируйте библиотеку.");
         }
         checkRenameCollision(track, name);
-        if (!expected.equals(signature(track))) throw new IOException("Файл изменился. Откройте трек заново.");
+        if (!expected.equals(signature(track))) throw new IOException("Файл изменился. Выберите «Перечитать файл» в меню.");
         Uri renamed = DocumentsContract.renameDocument(resolver, track.uri(), name);
         if (renamed == null) throw new IOException("Хранилище отказало в переименовании.");
         if (DocumentsContract.isTreeUri(track.uri())) {
@@ -459,6 +461,15 @@ final class Documents {
         BitmapFactory.decodeFile(image.getPath(), bounds);
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
         return BitmapFactory.decodeFile(image.getPath(), sample(bounds, maxEdge));
+    }
+
+    private static EmbeddedCover embeddedCover(File image) {
+        var bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(image.getPath(), bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        Bitmap bitmap = BitmapFactory.decodeFile(image.getPath(), sample(bounds, COVER_PREVIEW_EDGE));
+        return new EmbeddedCover(bitmap, bounds.outWidth, bounds.outHeight);
     }
 
     static CatalogPreview catalogPreview(byte[] image) throws IOException {

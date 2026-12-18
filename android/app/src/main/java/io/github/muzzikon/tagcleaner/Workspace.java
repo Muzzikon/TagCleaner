@@ -383,7 +383,7 @@ final class Workspace {
         Documents.Artwork cover = cover(row);
         submit("Открываем трек…", false, () -> {
             Detail data = readDetail(row);
-            Bitmap preview = cover == null ? null : Documents.preview(cover.file(), 512);
+            Bitmap preview = cover == null ? null : Documents.preview(cover.file(), Documents.COVER_PREVIEW_EDGE);
             return new Opened(data, preview);
         }, result -> {
             detail = result.detail();
@@ -532,7 +532,7 @@ final class Workspace {
 
     private static Documents.Tags withStamp(Documents.Tags tags, TrackOrder.Refresh stamp) {
         return new Documents.Tags(tags.fields(), tags.duration(), tags.hasCover(), stamp.signature(),
-                stamp.millis(), tags.preview());
+                stamp.millis(), tags.coverImage());
     }
 
     void clean() {
@@ -569,7 +569,7 @@ final class Workspace {
             } catch (Exception error) {
                 return new Renamed(result, new Detail(replacement, new Documents.Tags(selected.tags().fields(),
                         selected.tags().duration(), selected.tags().hasCover(), result.signature(),
-                        selected.tags().modified(), selected.tags().preview()), false, errorText(error)));
+                        selected.tags().modified(), selected.tags().coverImage()), false, errorText(error)));
             }
         }, renamed -> {
             Documents.Rename result = renamed.result();
@@ -843,7 +843,7 @@ final class Workspace {
     void useAudioMatch(RecognitionCheck check, AudioRecognition.Candidate candidate) {
         if (detail == null || busy || detail.row() != check.row()) return;
         if (!detail.tags().signature().equals(check.signature())) {
-            setMessage("Трек изменился. Откройте его заново и повторите распознавание.");
+            setMessage("Трек изменился. Выберите «Перечитать файл» в меню и повторите распознавание.");
             return;
         }
         ReleaseCatalog.Query original = catalogQuery(detail.tags().fields().optString("artist"),
@@ -973,7 +973,7 @@ final class Workspace {
         submit("Подготавливаем обложку…", false, () -> {
             Documents.Artwork artwork = candidate == null ? files.prepareArtwork(image, signature)
                     : files.prepareArtwork(catalog.artwork(candidate), signature);
-            Bitmap preview = Documents.preview(artwork.file(), 512);
+            Bitmap preview = Documents.preview(artwork.file(), Documents.COVER_PREVIEW_EDGE);
             if (preview == null) {
                 artwork.file().delete();
                 throw new IllegalArgumentException("Не удалось открыть предпросмотр обложки.");
@@ -1118,7 +1118,7 @@ final class Workspace {
         } catch (Exception error) {
             Log.w("TagCleaner", "Could not reread track after writing artwork", error);
             ui.post(() -> {
-                row.error = "Обложка вшита. Нажмите «Открыть заново», чтобы обновить карточку.";
+                row.error = "Обложка вшита. Выберите «Перечитать файл» в меню, чтобы обновить карточку.";
                 removeQueue(row);
             });
         }

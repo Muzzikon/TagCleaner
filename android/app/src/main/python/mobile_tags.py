@@ -42,7 +42,7 @@ def signature(descriptor):
 
 def check_signature(descriptor, expected):
     if describe(descriptor) != expected:
-        raise ValueError('Файл изменился. Откройте его заново перед записью.')
+        raise ValueError('Файл изменился. Выберите «Перечитать файл» в меню перед записью.')
 
 
 def describe(descriptor):
@@ -71,7 +71,7 @@ def inspect(descriptor, name, artwork_path=''):
         duration = getattr(audio.info, 'length', 0)
     if expected != signature(descriptor):
         raise ValueError('Файл изменился во время чтения.')
-    if artwork_path and cover and len(cover) <= 16 * 1024 * 1024:
+    if artwork_path and cover:
         Path(artwork_path).write_bytes(cover)
     return json.dumps({'tags': details, 'duration': duration, 'cover': bool(cover),
                        'signature': json.dumps(expected), 'modified': expected[3] // 1_000_000})
@@ -355,7 +355,7 @@ def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
             check_write_target(descriptor, writer, original)
             check_signature(descriptor, expected)
             if signature(writer) != target_signature:
-                raise ValueError('Файл изменился во время подготовки записи. Откройте его заново.')
+                raise ValueError('Файл изменился во время подготовки записи. Выберите «Перечитать файл» в меню.')
             set_times = timestamp_setter(descriptor, writer, times, local_access)
             if set_times is None:
                 return timestamp_blocked(descriptor, writer, local_access)
@@ -380,7 +380,7 @@ def restore(descriptor, name, expected, work_dir, backup_dir, uri, write_descrip
         check_write_target(descriptor, writer, current)
         check_signature(descriptor, expected)
         if signature(writer) != target_signature:
-            raise ValueError('Файл изменился во время подготовки восстановления. Откройте его заново.')
+            raise ValueError('Файл изменился во время подготовки восстановления. Выберите «Перечитать файл» в меню.')
         set_times = timestamp_setter(descriptor, writer, current_times, local_access)
         if set_times is None:
             return timestamp_blocked(descriptor, writer, local_access)
