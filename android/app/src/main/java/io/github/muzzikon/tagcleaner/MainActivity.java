@@ -17,6 +17,8 @@ import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ext.SdkExtensions;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -44,15 +46,19 @@ import android.widget.ListView;
 import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
 import java.text.DateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
@@ -71,16 +77,31 @@ public final class MainActivity extends Activity {
     private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters, libraryTools;
     private FrameLayout details;
     private ScrollView detailScroll;
+    private EditText queryField;
     private ListView trackList;
     private TrackAdapter adapter;
     private TextView heading, statusText, emptyText, trackCount;
     private Button menu, back, stop, section, queueAction, editOrder, applyOrder, storageAccess, applyEditor;
     private TextView orderHint;
     private ProgressBar progress, orderProgress;
+    private LinearLayout playerPanel;
+    private Button playButton;
+    private SeekBar positionBar;
+    private TextView playbackTime;
+    private TrackPlayer player;
+    private boolean seeking;
+    private final Handler playbackHandler = new Handler(Looper.getMainLooper());
+    private final Runnable playbackTick = new Runnable() {
+        @Override public void run() {
+            if (player != null && player.playing()) updatePlayback();
+            playbackHandler.postDelayed(this, 300);
+        }
+    };
     private final List<View> detailActions = new ArrayList<>();
     private int seenList = -1, seenDetail = -1, builtTab = -1, tab;
     private Workspace.Row renderedRow;
-    private boolean split, compact, backRegistered;
+    private boolean split, compact, backRegistered, shownSelection, selectionDrag;
+    private Set<Workspace.Row> rangeBase = new LinkedHashSet<>();
     private Workspace.Row draggedTrack;
     private int dragStart, dragY;
     private final Runnable dragScroll = this::scrollDraggedTrack;
@@ -123,6 +144,7 @@ public final class MainActivity extends Activity {
                 state.reopen = selected == null ? null : Uri.parse(selected);
             }
         }
+        player = new TrackPlayer(this, this::updatePlayback, state::setMessage);
         build();
         if (fresh) state.restoreLibrary();
     }
@@ -131,6 +153,7 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         state.listener = this::render;
+        playbackHandler.post(playbackTick);
         render();
     }
 
@@ -143,6 +166,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         rememberListPosition();
+        playbackHandler.removeCallbacks(playbackTick);
+        player.release();
         state.rememberView(tab);
         state.listener = null;
         super.onStop();
@@ -151,6 +176,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (coverPreviewDialog != null) coverPreviewDialog.dismiss();
+        playbackHandler.removeCallbacks(playbackTick);
+        player.release();
         if (backRegistered && Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
@@ -305,7 +332,7 @@ public final class MainActivity extends Activity {
         LinearLayout panel = column();
         LinearLayout filters = libraryFilters = line();
         filters.setPadding(dp(12), dp(8), dp(12), dp(8));
-        var query = new EditText(this);
+        EditText query = queryField = new EditText(this);
         query.setHint("Поиск треков");
         query.setTextSize(15);
         query.setTextColor(color(R.color.text));
@@ -360,6 +387,11 @@ public final class MainActivity extends Activity {
             if (state.busy || state.orderPreview != null) return;
             hideKeyboard();
             Workspace.Row row = adapter.getItem(position);
+            if (!state.selectedRows.isEmpty()) {
+                if (!state.selectedRows.remove(row)) state.selectedRows.add(row);
+                render();
+                return;
+            }
             if (state.detail != null && state.detail.row() == row) state.open(row);
             else confirmDiscard(() -> {
                 if (state.filter >= 1 && state.filter <= 4) tab = 1;
@@ -367,11 +399,24 @@ public final class MainActivity extends Activity {
             });
         });
         trackList.setOnItemLongClickListener((parent, view, position, id) -> {
-            if (state.busy || state.orderPreview == null) return false;
+            if (state.busy) return false;
             draggedTrack = adapter.getItem(position);
             dragStart = position;
+            selectionDrag = state.orderPreview == null;
+            if (selectionDrag) {
+                hideKeyboard();
+                rangeBase = new LinkedHashSet<>(state.selectedRows);
+                rangeBase.add(draggedTrack);
+                state.selectedRows.add(draggedTrack);
+                state.showDetail = false;
+            }
             if (view.startDragAndDrop(null, new View.DragShadowBuilder(view), draggedTrack, 0)) return true;
             draggedTrack = null;
+            if (selectionDrag) {
+                selectionDrag = false;
+                render();
+                return true;
+            }
             return false;
         });
         trackList.setOnDragListener((view, event) -> dragTrack(event));
@@ -403,6 +448,57 @@ public final class MainActivity extends Activity {
         detailContent.setFocusableInTouchMode(true);
         detailScroll.addView(detailContent, new ScrollView.LayoutParams(MATCH, WRAP, Gravity.CENTER_HORIZONTAL));
         inspector.addView(detailScroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        playerPanel = column();
+        playerPanel.setBackgroundColor(color(R.color.surface));
+        playerPanel.setPadding(dp(12), dp(6), dp(12), dp(8));
+        var controls = line();
+        playButton = button("▶", true, player::toggle);
+        playButton.setTextSize(20);
+        controls.addView(playButton, new LinearLayout.LayoutParams(dp(52), WRAP));
+        var timeline = column();
+        var timelineSize = new LinearLayout.LayoutParams(0, WRAP, 1);
+        timelineSize.setMarginStart(dp(10));
+        controls.addView(timeline, timelineSize);
+        positionBar = new SeekBar(this);
+        positionBar.setMax(1000);
+        positionBar.setContentDescription("Позиция воспроизведения");
+        positionBar.setProgressTintList(ColorStateList.valueOf(color(R.color.accent)));
+        positionBar.setThumbTintList(ColorStateList.valueOf(color(R.color.accent)));
+        positionBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar progress) { seeking = true; }
+            @Override public void onProgressChanged(SeekBar progress, int value, boolean user) {
+                if (user) playbackTime.setText(getString(R.string.playback_time, playbackClock(value), playbackClock(player.duration())));
+            }
+            @Override public void onStopTrackingTouch(SeekBar progress) {
+                seeking = false;
+                player.seek(progress.getProgress());
+            }
+        });
+        add(timeline, positionBar, 0, 0, 0);
+        playbackTime = label("", 12, R.color.muted, false);
+        playbackTime.setGravity(Gravity.CENTER_HORIZONTAL);
+        add(timeline, playbackTime, 0, 0, 0);
+        add(playerPanel, controls, 0, 0, 0);
+        inspector.addView(playerPanel, new LinearLayout.LayoutParams(MATCH, WRAP));
+        playerPanel.setVisibility(View.GONE);
+    }
+
+    private static String playbackClock(int millis) {
+        int seconds = Math.max(0, millis / 1000);
+        return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
+    }
+
+    private void updatePlayback() {
+        if (playButton == null || playbackTime == null || player == null) return;
+        playButton.setText(player.preparing() ? "…" : player.playing() ? "Ⅱ" : "▶");
+        playButton.setContentDescription(player.playing() ? "Приостановить" : "Прослушать трек");
+        playButton.setEnabled(!player.preparing());
+        if (!seeking) {
+            int duration = Math.max(1, player.duration()), position = player.position();
+            positionBar.setMax(duration);
+            positionBar.setProgress(position);
+            playbackTime.setText(getString(R.string.playback_time, playbackClock(position), playbackClock(player.duration())));
+        }
     }
 
     private boolean dragTrack(DragEvent event) {
@@ -411,7 +507,8 @@ public final class MainActivity extends Activity {
             case DragEvent.ACTION_DRAG_STARTED -> render();
             case DragEvent.ACTION_DRAG_LOCATION -> {
                 dragY = Math.round(event.getY());
-                moveTrackAtPointer(false);
+                if (selectionDrag) selectRangeAtPointer();
+                else moveTrackAtPointer(false);
                 trackList.removeCallbacks(dragScroll);
                 if (edgeScroll() != 0) trackList.postOnAnimation(dragScroll);
             }
@@ -420,7 +517,9 @@ public final class MainActivity extends Activity {
                 trackList.removeCallbacks(dragScroll);
                 Workspace.Row finished = draggedTrack;
                 draggedTrack = null;
-                if (!event.getResult()) state.moveTrack(finished, dragStart);
+                if (!selectionDrag && !event.getResult()) state.moveTrack(finished, dragStart);
+                selectionDrag = false;
+                rangeBase.clear();
                 render();
             }
         }
@@ -438,8 +537,27 @@ public final class MainActivity extends Activity {
         int step = edgeScroll();
         if (draggedTrack == null || step == 0) return;
         trackList.scrollListBy(step);
-        moveTrackAtPointer(true);
+        if (selectionDrag) selectRangeAtPointer();
+        else moveTrackAtPointer(true);
         trackList.postOnAnimation(dragScroll);
+    }
+
+    private void selectRangeAtPointer() {
+        if (adapter.rows.isEmpty()) return;
+        int y = Math.max(0, Math.min(trackList.getHeight() - 1, dragY));
+        int position = trackList.pointToPosition(trackList.getWidth() / 2, y);
+        if (position == ListView.INVALID_POSITION) {
+            position = dragY < trackList.getHeight() / 2 ? trackList.getFirstVisiblePosition()
+                    : trackList.getLastVisiblePosition();
+        }
+        if (position < 0 || position >= adapter.rows.size()) return;
+        var range = new LinkedHashSet<>(rangeBase);
+        range.addAll(adapter.rows.subList(Math.min(dragStart, position), Math.max(dragStart, position) + 1));
+        if (!range.equals(state.selectedRows)) {
+            state.selectedRows.clear();
+            state.selectedRows.addAll(range);
+            updateSelectionUi();
+        }
     }
 
     private void moveTrackAtPointer(boolean scrolling) {
@@ -457,18 +575,29 @@ public final class MainActivity extends Activity {
     private void setPanes() {
         if (trackList.getVisibility() == View.VISIBLE && library.getVisibility() == View.VISIBLE) rememberListPosition();
         boolean editing = state.orderPreview != null;
-        boolean twoPanes = split && !editing;
+        boolean selecting = !state.selectedRows.isEmpty();
+        shownSelection = selecting;
+        boolean twoPanes = split && !editing && !selecting;
         int libraryWidth = Math.max(dp(300), Math.min(dp(460), Math.round(body.getWidth() * 0.41f)));
         library.setLayoutParams(new LinearLayout.LayoutParams(twoPanes ? libraryWidth : MATCH, MATCH));
         details.setLayoutParams(new LinearLayout.LayoutParams(twoPanes ? 0 : MATCH, MATCH, twoPanes ? 1f : 0));
-        library.setVisibility(editing || split || !state.showDetail ? View.VISIBLE : View.GONE);
-        details.setVisibility(!editing && (split || state.showDetail) ? View.VISIBLE : View.GONE);
-        back.setVisibility(editing || (!split && state.showDetail) ? View.VISIBLE : View.GONE);
-        back.setText(editing ? "×" : "‹");
-        back.setContentDescription(editing ? "Отменить перестановку" : "К списку треков");
-        heading.setText(editing ? "Порядок треков" : state.showDetail && !split ? "Трек" : "TagCleaner");
+        library.setVisibility(editing || selecting || split || !state.showDetail ? View.VISIBLE : View.GONE);
+        details.setVisibility(!editing && !selecting && (split || state.showDetail) ? View.VISIBLE : View.GONE);
+        updateNavigation();
+    }
+
+    private void updateNavigation() {
+        boolean editing = state.orderPreview != null, selecting = !state.selectedRows.isEmpty();
+        boolean detailOpen = !split && state.showDetail;
+        boolean searching = !state.search.isEmpty() && !detailOpen && !editing && !selecting;
+        back.setVisibility(editing || selecting || detailOpen || searching ? View.VISIBLE : View.GONE);
+        back.setText(editing || selecting || searching ? "×" : "‹");
+        back.setContentDescription(editing ? "Отменить перестановку" : selecting ? "Снять выделение"
+                : searching ? "Очистить поиск" : "К списку треков");
+        heading.setText(editing ? "Порядок треков" : selecting ? "Выбрано: " + state.selectedRows.size()
+                : detailOpen ? "Трек" : "TagCleaner");
         if (Build.VERSION.SDK_INT >= 33) {
-            boolean shouldRegister = editing || (!split && state.showDetail);
+            boolean shouldRegister = editing || selecting || detailOpen || searching;
             if (shouldRegister && !backRegistered) {
                 backCallback = this::navigateBack;
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -480,22 +609,39 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void updateSelectionUi() {
+        updateNavigation();
+        boolean selecting = !state.selectedRows.isEmpty();
+        trackCount.setText(selecting ? "Выбрано · " + state.selectedRows.size()
+                : getString(R.string.track_count, adapter.rows.size()));
+        for (int i = 0; i < trackList.getChildCount(); i++) {
+            View child = trackList.getChildAt(i);
+            int position = trackList.getFirstVisiblePosition() + i;
+            if (child instanceof TrackTile tile && position < adapter.rows.size()) {
+                tile.bind(adapter.rows.get(position), position);
+            }
+        }
+    }
+
     private void render() {
         boolean editing = state.orderPreview != null;
-        boolean listVisible = editing || split || !state.showDetail;
+        boolean selecting = !state.selectedRows.isEmpty();
+        boolean listVisible = editing || selecting || split || !state.showDetail;
         if ((library.getVisibility() == View.VISIBLE) != listVisible
-                || (applyOrder.getVisibility() == View.VISIBLE) != editing) setPanes();
+                || (applyOrder.getVisibility() == View.VISIBLE) != editing || shownSelection != selecting) setPanes();
+        updateNavigation();
         applyOrder.setVisibility(editing ? View.VISIBLE : View.GONE);
         applyOrder.setEnabled(!state.busy && draggedTrack == null && state.orderChanged());
-        back.setEnabled(!editing || (!state.busy && draggedTrack == null));
+        back.setEnabled((!editing && !selecting) || (!state.busy && draggedTrack == null));
         menu.setVisibility(editing ? View.GONE : View.VISIBLE);
+        menu.setContentDescription(selecting ? "Действия с выбранными треками" : "Действия с библиотекой");
         updateStorageAccess();
         libraryFilters.setVisibility(editing ? View.GONE : View.VISIBLE);
         orderHint.setVisibility(editing ? View.VISIBLE : View.GONE);
-        editOrder.setVisibility(!editing && state.filter == 0 && state.search.trim().isEmpty() && state.rows.size() > 1
+        editOrder.setVisibility(!editing && !selecting && state.filter == 0 && state.search.trim().isEmpty() && state.rows.size() > 1
                 ? View.VISIBLE : View.GONE);
         editOrder.setEnabled(!state.busy);
-        libraryTools.setVisibility(!editing && !state.rows.isEmpty() ? View.VISIBLE : View.GONE);
+        libraryTools.setVisibility(!editing && !selecting && !state.rows.isEmpty() ? View.VISIBLE : View.GONE);
         boolean sectionChanged = shownFilter != state.filter || !state.search.equals(shownQuery);
         if (seenList != state.listRevision || sectionChanged) {
             if (!sectionChanged) rememberListPosition();
@@ -511,13 +657,20 @@ public final class MainActivity extends Activity {
             emptyText.setText(state.rows.isEmpty() ? "Выберите папку или файлы с музыкой" : "В этом разделе нет треков по вашему запросу");
         }
         if (seenDetail != state.detailRevision || builtTab != tab) renderDetail();
+        updateSelectionUi();
+        Workspace.Detail active = state.detail;
+        boolean canListen = !editing && !selecting && (split || state.showDetail) && active != null;
+        player.bind(canListen ? active.row().track.uri() : null,
+                canListen ? (int) Math.min(Integer.MAX_VALUE, active.tags().duration() * 1000) : 0);
+        playerPanel.setVisibility(canListen ? View.VISIBLE : View.GONE);
+        updatePlayback();
         updateEditorAction();
         menu.setEnabled(!state.busy);
         trackList.setEnabled(!state.busy);
         for (View action : detailActions) action.setEnabled(!state.busy);
         stateMessage();
         int queued = state.queueSize();
-        queueAction.setVisibility(!editing && state.filter == 4 && queued > 0 ? View.VISIBLE : View.GONE);
+        queueAction.setVisibility(!editing && !selecting && state.filter == 4 && queued > 0 ? View.VISIBLE : View.GONE);
         queueAction.setEnabled(!state.busy);
         queueAction.setText(getString(R.string.apply_queued, queued));
         if (state.backupInfo != null) showBackupDialog();
@@ -540,6 +693,21 @@ public final class MainActivity extends Activity {
             state.renameNotice = null;
             showRenamePreview(name);
         }
+        if (state.recognitionNotice != null) {
+            Workspace.RecognitionCheck check = state.recognitionNotice;
+            state.recognitionNotice = null;
+            showRecognition(check);
+        }
+        if (state.recognitionBatchNotice != null) {
+            List<Workspace.RecognitionCheck> checks = state.recognitionBatchNotice;
+            state.recognitionBatchNotice = null;
+            showRecognitionBatch(checks);
+        }
+        if (state.comparisonNotice != null) {
+            List<Workspace.LocalComparison> comparisons = state.comparisonNotice;
+            state.comparisonNotice = null;
+            showComparisons(comparisons);
+        }
         if (state.showCoverResults) {
             state.showCoverResults = false;
             showCoverOptions();
@@ -549,7 +717,7 @@ public final class MainActivity extends Activity {
 
     private void updateStorageAccess() {
         boolean available = Build.VERSION.SDK_INT >= 30 && state.orderPreview == null
-                && (split || !state.showDetail);
+                && state.selectedRows.isEmpty() && (split || !state.showDetail);
         storageAccess.setVisibility(available ? View.VISIBLE : View.GONE);
         if (!available) return;
         boolean allowed = DocumentTimes.hasFullAccess();
@@ -561,7 +729,7 @@ public final class MainActivity extends Activity {
 
     private void updateEditorAction() {
         Workspace.Detail data = state.detail;
-        boolean visible = state.orderPreview == null && (split || state.showDetail)
+        boolean visible = state.orderPreview == null && state.selectedRows.isEmpty() && (split || state.showDetail)
                 && data != null && data.readFailure() == null;
         applyEditor.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (!visible) return;
@@ -589,6 +757,7 @@ public final class MainActivity extends Activity {
     private void saveEditor() {
         if (!applyEditor.isEnabled() || state.detail == null) return;
         hideKeyboard();
+        player.release();
         if (!state.detail.row().track.writable()) export(tab == 1);
         else if (tab == 1) state.applyQueue(state.detail.row());
         else state.save(null, false);
@@ -602,12 +771,14 @@ public final class MainActivity extends Activity {
     private void stateMessage() {
         statusBar.setVisibility(state.message.isEmpty() ? View.GONE : View.VISIBLE);
         boolean savingOrder = state.busy && state.orderTotal > 0;
-        orderProgress.setVisibility(savingOrder ? View.VISIBLE : View.GONE);
-        if (savingOrder) {
-            orderProgress.setMax(state.orderTotal);
-            orderProgress.setProgress(state.orderDone, true);
+        boolean recognizing = state.busy && state.recognitionTotal > 0;
+        orderProgress.setVisibility(savingOrder || recognizing ? View.VISIBLE : View.GONE);
+        if (savingOrder || recognizing) {
+            orderProgress.setMax(savingOrder ? state.orderTotal : state.recognitionTotal);
+            orderProgress.setProgress(savingOrder ? state.orderDone : state.recognitionDone, true);
+            orderProgress.setContentDescription(recognizing ? "Прогресс анализа аудио" : "Прогресс сохранения порядка");
         }
-        progress.setVisibility(state.busy && !savingOrder ? View.VISIBLE : View.GONE);
+        progress.setVisibility(state.busy && !savingOrder && !recognizing ? View.VISIBLE : View.GONE);
         stop.setVisibility(state.busy && state.canCancel ? View.VISIBLE : View.GONE);
         if (!statusText.getText().toString().equals(state.message)) statusText.setText(state.message);
     }
@@ -643,6 +814,7 @@ public final class MainActivity extends Activity {
         }
         if (data.readFailure() != null) {
             add(detailContent, label(data.readFailure(), 15, R.color.error, false), 0, 12, 0);
+            action("Распознать по звуку", false, () -> state.recognizeAudio(Collections.singletonList(data.row())));
             showBackupAction(data);
             action("Открыть заново", false, state::refreshTrack);
             return;
@@ -666,6 +838,9 @@ public final class MainActivity extends Activity {
     }
 
     private void showTags(Workspace.Detail data) {
+        action("Распознать по звуку", false, () -> state.recognizeAudio(Collections.singletonList(data.row())));
+        Workspace.RecognitionCheck check = state.audioChecks.get(data.row());
+        if (check != null) action("Результат распознавания", false, () -> showRecognition(check));
         action("Выбрать релиз", false, () -> searchCatalog(false));
         if (!state.releases.isEmpty()) {
             action("Найденные релизы · " + state.releases.size(), false, this::showReleaseOptions);
@@ -724,7 +899,7 @@ public final class MainActivity extends Activity {
         if (data.backup() && data.row().track.writable()) {
             action("Восстановить оригинал", false, () -> confirm("Восстановить оригинал?",
                     "Последняя резервная копия заменит текущие теги и обложку с сохранением времени изменения файла.",
-                    "Восстановить", state::restore));
+                    "Восстановить", () -> { player.release(); state.restore(); }));
         }
     }
 
@@ -759,8 +934,101 @@ public final class MainActivity extends Activity {
         apply.setOnClickListener(view -> {
             dialog.dismiss();
             hideKeyboard();
+            player.release();
             state.rename(name.getText().toString());
         });
+    }
+
+    private void showRecognition(Workspace.RecognitionCheck check) {
+        var content = column();
+        add(content, label(check.row().track.name(), 15, R.color.text, true), 0, 8, 0);
+        AudioRecognition.Result result = check.result();
+        if (result == null || result.candidates().isEmpty()) {
+            String warning = result == null ? check.error() : result.warning();
+            add(content, label(warning.isEmpty() ? "Совпадение по звучанию не найдено." : warning,
+                    14, R.color.muted, false), 0, 8, 0);
+        } else {
+            add(content, label("Одна запись может быть опубликована под разными именами. Сверьте версию на слух.",
+                    13, R.color.muted, false), 0, 8, 0);
+            if (!result.warning().isEmpty()) add(content, label(result.warning(), 13, R.color.muted, false), 0, 8, 0);
+            if (result.candidates().size() > 1) {
+                add(content, label("Фрагменты дали разные ответы. Прослушайте трек и проверьте версию.", 14,
+                        R.color.error, false), 0, 8, 0);
+            }
+        }
+        var dialog = new AlertDialog.Builder(this).setTitle("Проверка по звучанию")
+                .setView(editionScroll(content)).setNegativeButton("Закрыть", null)
+                .setNeutralButton("Сравнить файлы", (window, which) -> {
+                    state.selectedRows.clear();
+                    state.selectedRows.add(check.row());
+                    state.showDetail = false;
+                    render();
+                    state.setMessage("Выберите другой трек и откройте «Сравнить звучание» в меню.");
+                }).create();
+        if (result != null) for (AudioRecognition.Candidate candidate : result.candidates()) {
+            var card = column();
+            card.setPadding(dp(12), dp(12), dp(12), dp(12));
+            card.setBackground(shape(R.color.background, R.color.outline, 12));
+            add(card, label(candidate.title(), 17, R.color.text, true), 0, 4, 0);
+            add(card, label(candidate.artist(), 14, R.color.text, false), 0, 6, 0);
+            String evidence = "Shazam · " + candidate.votes() + " из " + result.attempts() + " фрагментов";
+            add(card, label(evidence, 13, R.color.accent, true), 0, 4, 0);
+            if (candidate.skewed() || candidate.votes() < 2) {
+                add(card, label("Требуется проверка версии", 13, R.color.error, false), 0, 4, 0);
+            }
+            if (!candidate.album().isEmpty()) add(card, label(candidate.album(), 13, R.color.muted, false), 0, 4, 0);
+            if (!candidate.year().isEmpty()) add(card, label(candidate.year(), 13, R.color.muted, false), 0, 4, 0);
+            add(card, button("Заполнить черновик", true, () -> {
+                dialog.dismiss();
+                setTab(0);
+                state.useAudioMatch(check, candidate);
+            }), 4, 0, 0);
+            add(content, card, 6, 8, 0);
+        }
+        dialog.show();
+    }
+
+    private void showRecognitionBatch(List<Workspace.RecognitionCheck> checks) {
+        String[] descriptions = new String[checks.size()];
+        for (int i = 0; i < checks.size(); i++) {
+            Workspace.RecognitionCheck check = checks.get(i);
+            AudioRecognition.Result result = check.result();
+            String summary = result != null && !result.candidates().isEmpty()
+                    ? result.candidates().get(0).artist() + " – " + result.candidates().get(0).title()
+                    : "Совпадение не найдено";
+            descriptions[i] = check.row().track.name() + "\n" + summary;
+        }
+        new AlertDialog.Builder(this).setTitle("Результаты распознавания")
+                .setItems(descriptions, (dialog, which) -> confirmDiscard(() -> {
+                    setTab(0);
+                    state.reviewAudio(checks.get(which));
+                })).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void showComparisons(List<Workspace.LocalComparison> comparisons) {
+        var content = column();
+        if (!comparisons.isEmpty()) {
+            add(content, label("Первый выбранный файл", 12, R.color.muted, true), 0, 3, 0);
+            add(content, label(comparisons.get(0).reference().track.name(), 15, R.color.text, true), 0, 8, 0);
+        }
+        for (Workspace.LocalComparison comparison : comparisons) {
+            var card = column();
+            card.setPadding(dp(12), dp(12), dp(12), dp(12));
+            card.setBackground(shape(R.color.background, R.color.outline, 12));
+            add(card, label(comparison.compared().track.name(), 15, R.color.text, true), 0, 5, 0);
+            AudioRecognition.Comparison result = comparison.result();
+            if (result == null) add(card, label(comparison.error(), 13, R.color.error, false), 0, 0, 0);
+            else {
+                add(card, label(result.consistent() ? "Звучание совпадает в двух фрагментах" : "Совпадение записи не подтверждено",
+                        14, result.consistent() ? R.color.accent : R.color.muted, true), 0, 5, 0);
+                StringBuilder evidence = new StringBuilder("Сходство отпечатков");
+                for (SoundFingerprint.Overlap overlap : result.windows()) evidence.append(" · ").append(Math.round(overlap.similarity() * 100)).append("%");
+                add(card, label(evidence.toString(), 13, R.color.muted, false), 0, 0, 0);
+            }
+            add(content, card, 6, 8, 0);
+        }
+        new AlertDialog.Builder(this).setTitle("Сравнение звучания").setView(editionScroll(content))
+                .setNegativeButton("Закрыть", null).show();
     }
 
     private void showCover(Workspace.Detail data) {
@@ -1096,6 +1364,10 @@ public final class MainActivity extends Activity {
     }
 
     private void openMenu() {
+        if (!state.selectedRows.isEmpty()) {
+            openSelectionMenu();
+            return;
+        }
         var popup = new PopupMenu(this, menu);
         var entries = popup.getMenu();
         entries.add(0, FOLDER, 0, "Выбрать папку");
@@ -1115,6 +1387,42 @@ public final class MainActivity extends Activity {
                 case 7 -> state.showBackups();
                 case 8 -> openStorageSettings(null);
                 case 9 -> showThemeOptions();
+                default -> { return false; }
+            }
+            return true;
+        });
+        popup.show();
+    }
+
+    private void openSelectionMenu() {
+        var popup = new PopupMenu(this, menu);
+        var entries = popup.getMenu();
+        List<Workspace.Row> chosen = new ArrayList<>(state.selectedRows);
+        entries.add(0, 1, 0, "Распознать по звуку");
+        entries.add(0, 2, 1, "Перечитать теги");
+        if (chosen.size() >= 2) entries.add(0, 6, 1, "Сравнить звучание");
+        int queued = 0;
+        for (Workspace.Row row : chosen) if (state.cover(row) != null) queued++;
+        if (queued > 0) entries.add(0, 3, 2, "Вшить обложки · " + queued);
+        entries.add(0, 4, 3, "Выделить все в списке");
+        entries.add(0, 5, 4, "Снять выделение");
+        popup.setOnMenuItemClickListener(item -> {
+            switch (item.getItemId()) {
+                case 1 -> confirm("Распознать треки?", "Выбрано " + chosen.size()
+                        + ". Для каждого трека будут проверены аудиоотпечатки. Результаты можно просмотреть перед записью.",
+                        "Распознать", () -> state.recognizeAudio(chosen));
+                case 2 -> state.rereadSelected(chosen);
+                case 3 -> confirm("Вшить выбранные обложки?", "Будут записаны обложки из очереди для выделенных треков.",
+                        "Вшить", () -> state.applyQueueFor(new LinkedHashSet<>(chosen)));
+                case 4 -> {
+                    state.selectedRows.addAll(adapter.rows);
+                    render();
+                }
+                case 5 -> {
+                    state.selectedRows.clear();
+                    render();
+                }
+                case 6 -> state.compareAudio(chosen);
                 default -> { return false; }
             }
             return true;
@@ -1238,6 +1546,7 @@ public final class MainActivity extends Activity {
 
     private void export(boolean coverOnly) {
         if (state.detail == null) return;
+        player.release();
         if (coverOnly && (state.queued == null || !state.queued.artwork().signature().equals(state.detail.tags().signature()))) {
             state.setMessage("Выберите обложку заново перед сохранением копии.");
             return;
@@ -1329,8 +1638,20 @@ public final class MainActivity extends Activity {
     }
 
     private void navigateBack() {
-        if (state.orderPreview == null) {
-            showLibrary();
+        if (Build.VERSION.SDK_INT >= 30 && root.getRootWindowInsets() != null
+                && root.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
+            hideKeyboard();
+        } else if (!state.selectedRows.isEmpty()) {
+            if (!state.busy && draggedTrack == null) {
+                state.selectedRows.clear();
+                render();
+            }
+        } else if (state.orderPreview == null) {
+            if (!split && state.showDetail) showLibrary();
+            else if (!state.search.isEmpty()) {
+                queryField.setText("");
+                hideKeyboard();
+            } else showLibrary();
         } else if (!state.busy && draggedTrack == null) {
             if (state.orderChanged()) {
                 confirm("Отменить перестановку?", "Черновик порядка будет сброшен.", "Сбросить", state::closeOrder);
@@ -1343,7 +1664,8 @@ public final class MainActivity extends Activity {
     @Override
     @SuppressLint("GestureBackNavigation") // API 33+ uses OnBackInvokedDispatcher above.
     public void onBackPressed() {
-        if (Build.VERSION.SDK_INT < 33 && (state.orderPreview != null || (!split && state.showDetail))) navigateBack();
+        if (Build.VERSION.SDK_INT < 33 && (state.orderPreview != null || !state.selectedRows.isEmpty()
+                || (!split && state.showDetail) || !state.search.isEmpty())) navigateBack();
         else super.onBackPressed();
     }
 
@@ -1522,6 +1844,7 @@ public final class MainActivity extends Activity {
         void bind(Workspace.Row row, int position) {
             boundRow = row;
             boolean editing = state.orderPreview != null;
+            boolean selecting = !state.selectedRows.isEmpty(), selected = state.selectedRows.contains(row);
             String titleText = row.tags == null ? "" : row.tags.fields().optString("title");
             String artist = row.tags == null ? "" : row.tags.fields().optString("artist");
             String extension = row.track.name().substring(row.track.name().lastIndexOf('.') + 1).toUpperCase(Locale.ROOT);
@@ -1533,9 +1856,13 @@ public final class MainActivity extends Activity {
                     : row.noCandidate ? "Обложка не найдена" : "Без обложки");
             coverStatus.setTextColor(color(row.error != null ? R.color.error
                     : state.cover(row) != null ? R.color.accent : R.color.muted));
-            dragHandle.setVisibility(editing ? View.VISIBLE : View.GONE);
+            dragHandle.setText(selecting ? (selected ? "✓" : "○") : "≡");
+            dragHandle.setContentDescription(selecting ? (selected ? "Выбран" : "Не выбран") : "Перетащить");
+            dragHandle.setVisibility(editing || selecting ? View.VISIBLE : View.GONE);
             coverStatus.setVisibility(editing ? View.GONE : View.VISIBLE);
-            setBackgroundColor(draggedTrack == row || (!editing && state.detail != null && state.detail.row() == row)
+            setSelected(selected);
+            setBackgroundColor(draggedTrack == row || selected
+                    || (!editing && !selecting && state.detail != null && state.detail.row() == row)
                     ? color(R.color.highlight) : color(R.color.background));
         }
     }

@@ -100,6 +100,17 @@ class MobileTags(unittest.TestCase):
         self.assertEqual(self.audio.read_bytes(), self.original)
         self.assertFalse(mobile.backup_path(self.root, 'test-uri').exists())
 
+    def test_tag_save_reads_document_once_and_keeps_exact_backup(self):
+        with (patch.object(mobile, 'copy_original', wraps=mobile.copy_original) as copied,
+              patch.object(mobile, 'restore_times', side_effect=lambda _, times: os.utime(self.audio, ns=times)),
+              self.audio.open('r+b') as audio):
+            descriptor = audio.fileno()
+            self.assertEqual(self.edit(descriptor, mobile.describe(descriptor), {'title': 'changed'}), 'UPDATED')
+        copied.assert_called_once()
+        self.assertEqual(mobile.backup_path(self.root, 'test-uri').read_bytes(), self.original)
+        self.assertEqual(self.audio.stat().st_mtime_ns, self.modified)
+        self.assertEqual(File(self.audio).tags['TIT2'].text, ['changed'])
+
     def test_different_write_descriptor_requires_same_contents(self):
         other = self.root / 'other.wav'
         other.write_bytes(self.original[:-1] + b'\x01')

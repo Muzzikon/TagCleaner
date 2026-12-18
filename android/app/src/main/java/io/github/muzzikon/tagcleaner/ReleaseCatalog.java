@@ -520,7 +520,7 @@ final class ReleaseCatalog {
         return !parts.isEmpty() && parts.size() < ARTIST_JOIN.split(artist).length ? String.join(" & ", parts) : artist;
     }
 
-    private static String remixer(String title) {
+    static String remixer(String title) {
         var match = REMIXER.matcher(title);
         if (match.find()) return match.group(1).trim();
         var dash = DASH_REMIX.matcher(title);

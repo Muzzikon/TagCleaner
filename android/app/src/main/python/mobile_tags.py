@@ -330,19 +330,27 @@ def edit(descriptor, name, expected, updates, artwork_path, mime, width, height,
     timestamps = os.fstat(descriptor)
     times = (timestamps.st_atime_ns, timestamps.st_mtime_ns)
     backup = backup_path(backup_dir, uri)
-    # The backup and its staging file are on the same volume for atomic replacement.
+    values = json.loads(updates)
+    if output_descriptor == -1 and not values and not artwork_path:
+        return 'UNCHANGED'
+    # The original backup is copied once from the document provider. The working
+    # copy is then made from private storage, avoiding a second slow SAF read.
     with tempfile.TemporaryDirectory(dir=work_dir) as directory:
         staged = Path(directory) / ('audio' + suffix)
-        copy_original(descriptor, name, staged)
-        changed = edit_copy(staged, json.loads(updates), artwork_path, mime, width, height)
-        check_signature(descriptor, expected)
         if output_descriptor != -1:
+            copy_original(descriptor, name, staged)
+            edit_copy(staged, values, artwork_path, mime, width, height)
+            check_signature(descriptor, expected)
             return save_copy(descriptor, output_descriptor, writer, staged, times, local_access)
-        if not changed:
-            return 'UNCHANGED'
         with tempfile.TemporaryDirectory(dir=backup_dir, prefix='staging-') as backup_stage:
             original = Path(backup_stage) / 'original'
             copy_original(descriptor, name, original)
+            check_signature(descriptor, expected)
+            shutil.copyfile(original, staged)
+            changed = edit_copy(staged, values, artwork_path, mime, width, height)
+            check_signature(descriptor, expected)
+            if not changed:
+                return 'UNCHANGED'
             os.utime(original, ns=times)
             check_write_target(descriptor, writer, original)
             check_signature(descriptor, expected)

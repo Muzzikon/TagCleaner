@@ -16,12 +16,15 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -66,10 +69,14 @@ final class Workspace {
     private record Renamed(Documents.Rename result, Detail refreshed) {}
     private record Scan(Row row, Documents.Tags tags, String error) {}
     private record BatchRow(Row row, Documents.Artwork artwork) {}
+    record RecognitionCheck(Row row, String signature, AudioRecognition.Result result, String error) {}
+    record LocalComparison(Row reference, Row compared, AudioRecognition.Comparison result, String error) {}
 
     interface Task<T> { T run() throws Exception; }
 
     final List<Row> rows = new ArrayList<>();
+    final Set<Row> selectedRows = new LinkedHashSet<>();
+    final Map<Row, RecognitionCheck> audioChecks = new LinkedHashMap<>();
     private final Map<String, Documents.Artwork> queue = new LinkedHashMap<>();
     private final Map<Uri, Row> byUri = new HashMap<>();
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
@@ -80,6 +87,7 @@ final class Workspace {
     private final TrackOrder trackOrder;
     private final LibraryIndex libraryIndex;
     private final ReleaseCatalog catalog;
+    private final AudioRecognition recognition;
     private final SharedPreferences preferences;
     private final SharedPreferences coverVerdicts;
     private boolean indexed;
@@ -101,6 +109,10 @@ final class Workspace {
     ReleaseCatalog.Edition chosenEdition;
     ReleaseCatalog.Choice releaseNotice;
     String renameNotice;
+    RecognitionCheck recognitionNotice;
+    List<RecognitionCheck> recognitionBatchNotice;
+    List<LocalComparison> comparisonNotice;
+    Row reviewRecognition;
     boolean showReleaseResults, showCoverResults;
     JSONObject draft = new JSONObject();
     boolean busy;
@@ -115,10 +127,12 @@ final class Workspace {
     int listOffset;
     List<Row> orderPreview;
     int orderDone, orderTotal;
+    int recognitionDone, recognitionTotal;
 
     Workspace(Context context) {
         files = new Documents(context);
         catalog = new ReleaseCatalog(context.getCacheDir());
+        recognition = new AudioRecognition(context);
         trackOrder = new TrackOrder(files, context.getFilesDir());
         libraryIndex = new LibraryIndex(context.getFilesDir());
         preferences = context.getSharedPreferences("workspace", Context.MODE_PRIVATE);
@@ -242,7 +256,7 @@ final class Workspace {
                 }
                 if (!different) return;
                 ui.post(() -> {
-                    if (reconcileCancelled.get() || busy || detail != null || revision != listRevision
+                    if (reconcileCancelled.get() || busy || detail != null || !selectedRows.isEmpty() || revision != listRevision
                             || !source.equals(sourceKey())) return;
                     rows.clear();
                     byUri.clear();
@@ -274,6 +288,9 @@ final class Workspace {
     void load() {
         if (busy || (folder == null && pickedFiles.isEmpty())) return;
         indexed = false;
+        selectedRows.clear();
+        audioChecks.clear();
+        reviewRecognition = null;
         detail = null;
         queued = null;
         resetCatalog();
@@ -373,6 +390,10 @@ final class Workspace {
             if (cover != null) queued = new PreparedCover(cover, result.queuedPreview());
             setDraftFromTags();
             message = "";
+            if (reviewRecognition == row) {
+                reviewRecognition = null;
+                recognitionNotice = audioChecks.get(row);
+            }
         });
     }
 
@@ -412,7 +433,7 @@ final class Workspace {
     private record ScanSummary(int done, String recovery) {}
 
     void startOrder() {
-        if (busy || orderPreview != null || rows.size() < 2 || filter != 0 || !search.trim().isEmpty()) return;
+        if (busy || orderPreview != null || !selectedRows.isEmpty() || rows.size() < 2 || filter != 0 || !search.trim().isEmpty()) return;
         orderPreview = new ArrayList<>(rows);
         showDetail = false;
         listRevision++;
@@ -719,6 +740,169 @@ final class Workspace {
         });
     }
 
+    void recognizeAudio(List<Row> requested) {
+        if (busy || requested.isEmpty()) return;
+        var targets = new ArrayList<>(new LinkedHashSet<>(requested));
+        recognitionTotal = targets.size();
+        recognitionDone = 0;
+        submit("Подготавливаем распознавание…", true, () -> {
+            var completed = new ArrayList<RecognitionCheck>();
+            for (Row row : targets) {
+                if (cancelled.get()) break;
+                String signature = "";
+                try {
+                    signature = files.signature(row.track);
+                    int number = completed.size() + 1;
+                    double duration = row.tags == null ? 0 : row.tags.duration();
+                    AudioRecognition.Result result = recognition.recognize(row.track.uri(), duration, cancelled::get,
+                            progress -> ui.post(() -> setMessage(progress + "\nТрек " + number + " из " + targets.size())));
+                    if (cancelled.get()) break;
+                    if (!signature.equals(files.signature(row.track))) {
+                        throw new IllegalStateException("Файл изменился во время распознавания. Повторите поиск.");
+                    }
+                    completed.add(new RecognitionCheck(row, signature, result, ""));
+                    if (result.warning().contains("ограничил")) break;
+                } catch (Exception error) {
+                    if (cancelled.get()) break;
+                    completed.add(new RecognitionCheck(row, signature, null, errorText(error)));
+                }
+                int done = completed.size();
+                ui.post(() -> {
+                    recognitionDone = done;
+                    setMessage("Распознавание · " + done + " из " + targets.size());
+                });
+            }
+            return completed;
+        }, completed -> {
+            recognitionDone = completed.size();
+            recognitionTotal = 0;
+            for (RecognitionCheck check : completed) audioChecks.put(check.row(), check);
+            int matched = 0;
+            for (RecognitionCheck check : completed) {
+                if (check.result() != null && !check.result().candidates().isEmpty()) matched++;
+            }
+            message = (cancelled.get() ? "Остановлено" : "Распознавание завершено")
+                    + " · найдено " + matched + " из " + completed.size();
+            if (targets.size() == 1 && !completed.isEmpty() && selectedRows.isEmpty()) recognitionNotice = completed.get(0);
+            else if (!completed.isEmpty()) recognitionBatchNotice = completed;
+            detailRevision++;
+        });
+    }
+
+    void reviewAudio(RecognitionCheck check) {
+        if (busy || !rows.contains(check.row())) return;
+        selectedRows.clear();
+        if (detail != null && detail.row() == check.row()) {
+            showDetail = true;
+            recognitionNotice = check;
+            notifyChange();
+        } else {
+            reviewRecognition = check.row();
+            open(check.row());
+        }
+    }
+
+    void compareAudio(List<Row> requested) {
+        if (busy || requested.size() < 2) return;
+        var targets = new ArrayList<>(requested);
+        Row reference = targets.remove(0);
+        recognitionTotal = targets.size();
+        recognitionDone = 0;
+        submit("Сравниваем звучание выбранных треков…", true, () -> {
+            var results = new ArrayList<LocalComparison>();
+            String referenceSignature = files.signature(reference.track);
+            for (Row row : targets) {
+                if (cancelled.get()) break;
+                try {
+                    String signature = files.signature(row.track);
+                    AudioRecognition.Comparison match = recognition.compare(reference.track.uri(), row.track.uri(), cancelled::get);
+                    if (!signature.equals(files.signature(row.track)) || !referenceSignature.equals(files.signature(reference.track))) {
+                        throw new IllegalStateException("Файл изменился во время сравнения.");
+                    }
+                    results.add(new LocalComparison(reference, row, match, ""));
+                } catch (Exception error) {
+                    if (cancelled.get()) break;
+                    results.add(new LocalComparison(reference, row, null, errorText(error)));
+                }
+                int done = results.size();
+                ui.post(() -> {
+                    recognitionDone = done;
+                    setMessage("Сравниваем звучание · " + done + " из " + targets.size());
+                });
+            }
+            return results;
+        }, results -> {
+            recognitionDone = results.size();
+            recognitionTotal = 0;
+            if (!results.isEmpty()) comparisonNotice = results;
+            message = (cancelled.get() ? "Сравнение остановлено" : "Сравнение завершено")
+                    + " · " + results.size() + " из " + targets.size();
+        });
+    }
+
+    void useAudioMatch(RecognitionCheck check, AudioRecognition.Candidate candidate) {
+        if (detail == null || busy || detail.row() != check.row()) return;
+        if (!detail.tags().signature().equals(check.signature())) {
+            setMessage("Трек изменился. Откройте его заново и повторите распознавание.");
+            return;
+        }
+        ReleaseCatalog.Query original = catalogQuery(detail.tags().fields().optString("artist"),
+                detail.tags().fields().optString("title"), "");
+        boolean same = ReleaseCatalog.matches(original, candidate.title(), candidate.artist());
+        JSONObject updates = fieldsCopy(draft);
+        put(updates, "title", candidate.title());
+        put(updates, "artist", candidate.artist());
+        if (!same) {
+            for (String field : new String[]{"album", "albumartist", "date", "tracknumber", "discnumber", "remixer"}) {
+                put(updates, field, "");
+            }
+        }
+        if (!candidate.album().isEmpty() && (!same || updates.optString("album").isEmpty())) put(updates, "album", candidate.album());
+        if (!candidate.year().isEmpty() && (!same || updates.optString("date").isEmpty())) put(updates, "date", candidate.year());
+        String remixer = ReleaseCatalog.remixer(candidate.title());
+        if (!remixer.isEmpty()) put(updates, "remixer", remixer);
+        submit("Подготавливаем найденные теги…", false, () -> files.clean(updates), formatted -> {
+            if (!same) resetCatalog();
+            draft = formatted;
+            showDetail = true;
+            detailRevision++;
+            message = "Результат по звучанию в черновике. Проверьте релиз и подтвердите теги галочкой.";
+        });
+    }
+
+    void rereadSelected(List<Row> requested) {
+        if (busy || requested.isEmpty()) return;
+        var targets = new ArrayList<>(requested);
+        submit("Перечитываем теги выбранных треков…", true, () -> {
+            int count = 0;
+            for (Row row : targets) {
+                if (cancelled.get()) break;
+                try {
+                    Documents.Tags tags = files.inspect(row.track, false);
+                    ui.post(() -> {
+                        row.update(tags);
+                        row.error = null;
+                        loadVerdict(row, tags);
+                        listRevision++;
+                    });
+                } catch (Exception error) {
+                    String failure = errorText(error);
+                    ui.post(() -> {
+                        row.error = failure;
+                        listRevision++;
+                    });
+                }
+                int done = ++count;
+                ui.post(() -> setMessage("Перечитываем теги · " + done + " из " + targets.size()));
+            }
+            return count;
+        }, done -> {
+            reorder();
+            listRevision++;
+            message = "Прочитано · " + done + " из " + targets.size();
+        });
+    }
+
     void resolveRelease(ReleaseCatalog.Edition edition) {
         if (detail == null || busy || !releases.contains(edition)) return;
         submit("Читаем треклист релиза…", true, () -> {
@@ -863,14 +1047,18 @@ final class Workspace {
     }
 
     void applyQueue(Row only) {
+        applyQueueFor(only == null ? null : Collections.singleton(only));
+    }
+
+    void applyQueueFor(Set<Row> selected) {
         var batch = new ArrayList<BatchRow>();
         for (Row row : rows) {
             Documents.Artwork cover = cover(row);
-            if (cover != null && (only == null || only == row)) batch.add(new BatchRow(row, cover));
+            if (cover != null && (selected == null || selected.contains(row))) batch.add(new BatchRow(row, cover));
         }
         int total = batch.size();
         if (total == 0 || busy) return;
-        Detail selected = detail;
+        Detail opened = detail;
         submit("Вшиваем обложки…", total > 1, () -> {
             int done = 0;
             int errors = 0;
@@ -888,7 +1076,7 @@ final class Workspace {
                     if (result == Documents.Save.DATE_BLOCKED) {
                         throw new IllegalStateException("Обложка не вшита. Хранилище не позволяет сохранить время изменения трека.");
                     }
-                    refreshWrittenCover(row, selected != null && selected.row() == row);
+                    refreshWrittenCover(row, opened != null && opened.row() == row);
                 } catch (Exception error) {
                     String failure = errorText(error);
                     ui.post(() -> {
@@ -910,7 +1098,7 @@ final class Workspace {
                         + (result[0] - result[1]) + " из " + total + (result[1] == 0 ? "" : " · ошибок: " + result[1]);
             }
             if (!cancelled.get() && result[2] != 0) {
-                storageNotice = new StorageRequest(() -> applyQueue(only), false);
+                storageNotice = new StorageRequest(() -> applyQueueFor(selected), false);
             }
         });
     }
@@ -1010,6 +1198,7 @@ final class Workspace {
                 String failure = errorText(error);
                 ui.post(() -> {
                     busy = false;
+                    recognitionTotal = 0;
                     setMessage(failure);
                 });
             }
