@@ -398,9 +398,13 @@ final class Workspace {
     }
 
     private Detail readDetail(Row row) throws Exception {
+        return readDetail(row, null);
+    }
+
+    private Detail readDetail(Row row, Documents.EmbeddedCover previous) throws Exception {
         boolean backup = files.hasBackup(row.track.uri());
         try {
-            return new Detail(row, files.inspect(row.track, true), backup, null);
+            return new Detail(row, files.inspect(row.track, true, previous), backup, null);
         } catch (Exception error) {
             String failure = errorText(error);
             String signature = backup ? files.signature(row.track) : "";
@@ -565,7 +569,7 @@ final class Workspace {
             Documents.Rename result = files.rename(old, selected.tags().signature(), name);
             Row replacement = new Row(result.track());
             try {
-                return new Renamed(result, readDetail(replacement));
+                return new Renamed(result, readDetail(replacement, selected.tags().coverImage()));
             } catch (Exception error) {
                 return new Renamed(result, new Detail(replacement, new Documents.Tags(selected.tags().fields(),
                         selected.tags().duration(), selected.tags().hasCover(), result.signature(),

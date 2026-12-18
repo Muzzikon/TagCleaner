@@ -9,6 +9,10 @@ import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 
 import com.chaquo.python.PyException;
 import com.chaquo.python.PyObject;
@@ -44,10 +48,11 @@ final class Documents {
             Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
             Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS
     };
+    private static final String[] CHILD_NAMES = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME};
 
     record Track(Uri uri, String name, long modified, boolean writable) {}
     record Tags(JSONObject fields, double duration, boolean hasCover, String signature, long modified, EmbeddedCover coverImage) {}
-    record EmbeddedCover(Bitmap bitmap, int width, int height) {}
+    record EmbeddedCover(Bitmap bitmap, int width, int height, String digest) {}
     record Artwork(File file, String mime, int width, int height, String signature) {}
     record CatalogPreview(Bitmap bitmap, int width, int height) {}
     record BackupStats(int count, long bytes) {}
@@ -152,14 +157,24 @@ final class Documents {
     }
 
     Tags inspect(Track track, boolean preview) throws Exception {
+        return inspect(track, preview, null);
+    }
+
+    Tags inspect(Track track, boolean preview, EmbeddedCover previous) throws Exception {
         PyObject engine = python();
         File image = preview ? File.createTempFile("preview-", ".image", workspace) : null;
         try {
             for (int attempt = 0; ; attempt++) {
                 try (ParcelFileDescriptor descriptor = open(track.uri(), "r")) {
                     var data = new JSONObject(engine.callAttr("inspect", descriptor.getFd(), track.name(),
-                            image == null ? "" : image.getPath()).toString());
-                    EmbeddedCover cover = image == null || image.length() == 0 ? null : embeddedCover(image);
+                            image == null ? "" : image.getPath(), previous == null ? "" : previous.digest()).toString());
+                    String digest = data.optString("cover_digest");
+                    EmbeddedCover cover = null;
+                    if (previous != null && !digest.isEmpty() && digest.equals(previous.digest())) {
+                        cover = previous;
+                    } else if (image != null && image.length() != 0) {
+                        cover = embeddedCover(image, digest);
+                    }
                     return new Tags(data.getJSONObject("tags"), data.getDouble("duration"),
                             data.getBoolean("cover"), data.getString("signature"), data.getLong("modified"), cover);
                 } catch (PyException error) {
@@ -236,17 +251,29 @@ final class Documents {
         try (Cursor cursor = resolver.query(uri, FILE_COLUMNS, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) return track(uri, cursor.getString(0), cursor.getLong(1), cursor.getInt(2));
         } catch (Exception ignored) {}
-        return new Track(uri, fallback, source.modified(), source.writable());
+        String id = DocumentsContract.getDocumentId(uri);
+        int separator = Math.max(id.indexOf(':'), id.lastIndexOf('/'));
+        String actual = separator < 0 ? fallback : id.substring(separator + 1);
+        return new Track(uri, actual, source.modified(), source.writable());
     }
 
     private void checkRenameCollision(Track track, String name) throws IOException {
+        String[] siblings = localSiblingNames(track);
+        if (siblings != null) {
+            for (String sibling : siblings) {
+                if (!track.name().equals(sibling) && name.equalsIgnoreCase(sibling)) {
+                    throw new IOException("В папке уже есть файл с таким именем.");
+                }
+            }
+            return;
+        }
         if (!DocumentsContract.isTreeUri(track.uri())) return;
         String id = DocumentsContract.getDocumentId(track.uri());
         int separator = Math.max(id.lastIndexOf('/'), id.lastIndexOf(':'));
         if (separator < 0) return;
         String parent = id.substring(0, separator + (id.charAt(separator) == ':' ? 1 : 0));
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(track.uri(), parent);
-        try (Cursor cursor = resolver.query(children, TREE_COLUMNS, null, null, null)) {
+        try (Cursor cursor = resolver.query(children, CHILD_NAMES, null, null, null)) {
             if (cursor == null) throw new IOException("Не удалось проверить имена в папке.");
             while (cursor.moveToNext()) {
                 if (!id.equals(cursor.getString(0)) && name.equalsIgnoreCase(cursor.getString(1))) {
@@ -254,6 +281,43 @@ final class Documents {
                 }
             }
         }
+    }
+
+    private String[] localSiblingNames(Track track) {
+        if (!DocumentTimes.hasFullAccess()) return null;
+        try (ParcelFileDescriptor descriptor = open(track.uri(), "r")) {
+            String path = Os.readlink("/proc/self/fd/" + descriptor.getFd());
+            if (!path.startsWith("/storage/") && !path.startsWith("/mnt/user/")) return null;
+            var opened = Os.fstat(descriptor.getFileDescriptor());
+            String[] names = verifiedSiblingNames(new File(path), track.name(), opened);
+            if (names != null) return names;
+            if (path.startsWith("/mnt/user/")) {
+                // Android's external-storage provider may open the per-user mount instead of /storage.
+                int volume = path.indexOf('/', "/mnt/user/".length());
+                if (volume >= 0) {
+                    return verifiedSiblingNames(new File("/storage" + path.substring(volume)), track.name(), opened);
+                }
+            }
+        } catch (ErrnoException | IOException | SecurityException unavailable) {
+            // Scoped storage and some document providers expose a different filesystem view.
+        }
+        return null;
+    }
+
+    private static String[] verifiedSiblingNames(File source, String filename, StructStat opened) {
+        if (!filename.equals(source.getName())) return null;
+        try {
+            var local = Os.lstat(source.getPath());
+            if (!OsConstants.S_ISREG(local.st_mode) || opened.st_dev != local.st_dev || opened.st_ino != local.st_ino) return null;
+            File parent = source.getParentFile();
+            String[] names = parent == null ? null : parent.list();
+            if (names == null) return null;
+            // The direct view must contain the selected document before it can replace the provider query.
+            for (String name : names) if (filename.equals(name)) return names;
+        } catch (ErrnoException | SecurityException unavailable) {
+            // The same document can be inaccessible by path on scoped storage.
+        }
+        return null;
     }
 
     private String verifyRename(Track track, String original) throws Exception {
@@ -463,13 +527,13 @@ final class Documents {
         return BitmapFactory.decodeFile(image.getPath(), sample(bounds, maxEdge));
     }
 
-    private static EmbeddedCover embeddedCover(File image) {
+    private static EmbeddedCover embeddedCover(File image, String digest) {
         var bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeFile(image.getPath(), bounds);
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
         Bitmap bitmap = BitmapFactory.decodeFile(image.getPath(), sample(bounds, COVER_PREVIEW_EDGE));
-        return new EmbeddedCover(bitmap, bounds.outWidth, bounds.outHeight);
+        return new EmbeddedCover(bitmap, bounds.outWidth, bounds.outHeight, digest);
     }
 
     static CatalogPreview catalogPreview(byte[] image) throws IOException {

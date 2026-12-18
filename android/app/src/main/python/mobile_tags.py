@@ -62,7 +62,7 @@ def fields(audio):
     return {field: read_value(audio, field) for field in FIELDS}
 
 
-def inspect(descriptor, name, artwork_path=''):
+def inspect(descriptor, name, artwork_path='', known_artwork=''):
     expected = signature(descriptor)
     with NamedReader(descriptor, name) as reader:
         audio = open_audio(reader)
@@ -71,10 +71,12 @@ def inspect(descriptor, name, artwork_path=''):
         duration = getattr(audio.info, 'length', 0)
     if expected != signature(descriptor):
         raise ValueError('Файл изменился во время чтения.')
-    if artwork_path and cover:
+    cover_digest = hashlib.sha256(cover).hexdigest() if artwork_path and cover else ''
+    if cover_digest and cover_digest != known_artwork:
         Path(artwork_path).write_bytes(cover)
     return json.dumps({'tags': details, 'duration': duration, 'cover': bool(cover),
-                       'signature': json.dumps(expected), 'modified': expected[3] // 1_000_000})
+                       'cover_digest': cover_digest, 'signature': json.dumps(expected),
+                       'modified': expected[3] // 1_000_000})
 
 
 def cleanup(values):

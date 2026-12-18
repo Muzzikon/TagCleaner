@@ -86,6 +86,25 @@ class MobileTags(unittest.TestCase):
         self.assertEqual(tags['tags']['date'], '2018-01-25')
         self.assertTrue(tags['cover'])
 
+    def test_cover_preview_is_reused_only_for_identical_embedded_bytes(self):
+        preview = self.root / 'preview.image'
+        with self.audio.open('rb') as audio:
+            first = json.loads(mobile.inspect(audio.fileno(), self.audio.name, str(preview)))
+        self.assertEqual(preview.read_bytes(), b'back cover')
+        self.assertTrue(first['cover_digest'])
+        preview.unlink()
+
+        with self.audio.open('rb') as audio:
+            same = json.loads(mobile.inspect(audio.fileno(), self.audio.name, str(preview), first['cover_digest']))
+        self.assertEqual(same['cover_digest'], first['cover_digest'])
+        self.assertFalse(preview.exists())
+
+        mobile.edit_copy(self.audio, {}, self.image, 'image/jpeg', 64, 64)
+        with self.audio.open('rb') as audio:
+            changed = json.loads(mobile.inspect(audio.fileno(), self.audio.name, str(preview), first['cover_digest']))
+        self.assertNotEqual(changed['cover_digest'], first['cover_digest'])
+        self.assertEqual(preview.read_bytes(), self.image.read_bytes())
+
     def test_stale_signature_leaves_original_untouched(self):
         with self.audio.open('r+b') as audio:
             with self.assertRaisesRegex(ValueError, 'Файл изменился'):
