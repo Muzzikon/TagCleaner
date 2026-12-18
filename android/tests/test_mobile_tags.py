@@ -40,6 +40,34 @@ class MobileTags(unittest.TestCase):
         os.utime(self.audio, ns=(self.modified, self.modified))
         self.modified = self.audio.stat().st_mtime_ns
 
+    def test_cleanup_uses_desktop_title_rules(self):
+        values = {
+            'title': 'robert - SampliFire remix',
+            'artist': 'TYNAN &amp; SampliFire',
+            'album': 'Never Say Die vol. 2',
+            'date': '2026',
+        }
+        result = json.loads(mobile.cleanup(json.dumps(values)))
+        self.assertEqual(result['title'], 'robert (SampliFire Remix)')
+        self.assertEqual(result['artist'], 'TYNAN & SampliFire')
+        self.assertEqual(result['album'], 'Never Say Die, Volume 2')
+        self.assertEqual(result['date'], '2026')
+        self.assertEqual(json.loads(mobile.cleanup('{"title":"robert"}'))['title'], 'robert')
+
+    def test_rename_suggestion_preserves_extension_and_filename_rules(self):
+        tags = json.dumps({'artist': 'TYNAN & SampliFire', 'title': 'robert: VIP?'})
+        self.assertEqual(mobile.rename_suggestion('old.MP3', tags), 'TYNAN & SampliFire - robert：VIP？.MP3')
+        self.assertEqual(mobile.check_filename('old.MP3', 'new.MP3'), 'new.MP3')
+        with self.assertRaises(ValueError):
+            mobile.check_filename('old.mp3', '../new.mp3')
+        with self.assertRaises(ValueError):
+            mobile.check_filename('old.mp3', 'new.flac')
+        with self.assertRaises(ValueError):
+            mobile.rename_suggestion('old.mp3', '{"title":"robert"}')
+        long_name = mobile.rename_suggestion('old.mp3', json.dumps({'artist': 'Я' * 180, 'title': 'Трек'}))
+        self.assertLessEqual(len(long_name.encode('utf-8')), 255)
+        self.assertTrue(long_name.endswith('.mp3'))
+
     def edit(self, descriptor, signature, updates, artwork=False, output=-1, local_access=None):
         return mobile.edit(descriptor, self.audio.name, signature, json.dumps(updates),
                            str(self.image) if artwork else '', 'image/jpeg', 64, 64,

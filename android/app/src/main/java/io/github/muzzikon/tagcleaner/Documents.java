@@ -16,6 +16,7 @@ import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -48,6 +49,7 @@ final class Documents {
     record Artwork(File file, String mime, int width, int height, String signature) {}
     record CatalogPreview(Bitmap bitmap, int width, int height) {}
     record BackupStats(int count, long bytes) {}
+    record Rename(Track track, String signature, String warning) {}
     enum Save { UNCHANGED, UPDATED, COPIED, DATE_BLOCKED, ACCESS_REQUIRED }
 
     private final Context context;
@@ -174,6 +176,119 @@ final class Documents {
 
     JSONObject clean(JSONObject fields) throws Exception {
         return new JSONObject(python().callAttr("cleanup", fields.toString()).toString());
+    }
+
+    String renameSuggestion(Track track, JSONObject savedTags) throws Exception {
+        return python().callAttr("rename_suggestion", track.name(), savedTags.toString()).toString();
+    }
+
+    Rename rename(Track track, String expected, String name) throws Exception {
+        python().callAttr("check_filename", track.name(), name);
+        if (name.equals(track.name())) throw new IOException("Файл уже имеет это имя.");
+        if (!"com.android.externalstorage.documents".equals(track.uri().getAuthority())) {
+            throw new IOException("Для переименования откройте локальную папку с музыкой.");
+        }
+        try (Cursor cursor = resolver.query(track.uri(), FILE_COLUMNS, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst() || (cursor.getInt(2) & Document.FLAG_SUPPORTS_RENAME) == 0) {
+                throw new IOException("Хранилище не разрешает переименование этого файла.");
+            }
+            if (!track.name().equals(cursor.getString(0))) throw new IOException("Имя файла изменилось. Откройте трек заново.");
+        }
+        checkRenameCollision(track, name);
+        if (!expected.equals(signature(track))) throw new IOException("Файл изменился. Откройте трек заново.");
+        Uri renamed = DocumentsContract.renameDocument(resolver, track.uri(), name);
+        if (renamed == null) throw new IOException("Хранилище отказало в переименовании.");
+        if (DocumentsContract.isTreeUri(track.uri())) {
+            renamed = DocumentsContract.buildDocumentUriUsingTree(track.uri(), DocumentsContract.getDocumentId(renamed));
+        }
+        Track destination = readTrack(renamed, name, track);
+        try {
+            if (!name.equals(destination.name())) throw new IOException("В папке уже есть файл с таким именем.");
+            String current = verifyRename(destination, expected);
+            String warning = migrateBackup(track.uri(), renamed);
+            persistRenamed(renamed);
+            return new Rename(destination, current, warning);
+        } catch (Exception failure) {
+            String warning = "Переименование отменено. " + failure.getMessage();
+            try {
+                Uri restored = DocumentsContract.renameDocument(resolver, renamed, track.name());
+                if (restored == null) throw new IOException("Не удалось вернуть прежнее имя.");
+                if (DocumentsContract.isTreeUri(track.uri())) {
+                    restored = DocumentsContract.buildDocumentUriUsingTree(track.uri(), DocumentsContract.getDocumentId(restored));
+                }
+                destination = readTrack(restored, track.name(), track);
+                if (!track.name().equals(destination.name())) throw new IOException("Хранилище изменило имя при возврате.");
+                String current = verifyRename(destination, expected);
+                persistRenamed(restored);
+                return new Rename(destination, current, warning);
+            } catch (Exception rollback) {
+                persistRenamed(destination.uri());
+                String current = "";
+                try { current = signature(destination); } catch (Exception ignored) {}
+                return new Rename(destination, current, warning + " Проверьте фактическое имя: " + destination.name());
+            }
+        }
+    }
+
+    private Track readTrack(Uri uri, String fallback, Track source) {
+        try (Cursor cursor = resolver.query(uri, FILE_COLUMNS, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) return track(uri, cursor.getString(0), cursor.getLong(1), cursor.getInt(2));
+        } catch (Exception ignored) {}
+        return new Track(uri, fallback, source.modified(), source.writable());
+    }
+
+    private void checkRenameCollision(Track track, String name) throws IOException {
+        if (!DocumentsContract.isTreeUri(track.uri())) return;
+        String id = DocumentsContract.getDocumentId(track.uri());
+        int separator = Math.max(id.lastIndexOf('/'), id.lastIndexOf(':'));
+        if (separator < 0) return;
+        String parent = id.substring(0, separator + (id.charAt(separator) == ':' ? 1 : 0));
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(track.uri(), parent);
+        try (Cursor cursor = resolver.query(children, TREE_COLUMNS, null, null, null)) {
+            if (cursor == null) throw new IOException("Не удалось проверить имена в папке.");
+            while (cursor.moveToNext()) {
+                if (!id.equals(cursor.getString(0)) && name.equalsIgnoreCase(cursor.getString(1))) {
+                    throw new IOException("В папке уже есть файл с таким именем.");
+                }
+            }
+        }
+    }
+
+    private String verifyRename(Track track, String original) throws Exception {
+        JSONArray before = new JSONArray(original);
+        String current = signature(track);
+        JSONArray after = new JSONArray(current);
+        for (int i = 0; i < 3; i++) {
+            if (before.getLong(i) != after.getLong(i)) throw new IOException("Хранилище заменило исходный файл.");
+        }
+        if (before.getLong(3) != after.getLong(3)) {
+            if (orderTimestamp(track, current, before.getLong(3)) != Save.UPDATED) {
+                throw new IOException("Не удалось сохранить исходную дату изменения.");
+            }
+            current = signature(track);
+            if (new JSONArray(current).getLong(3) != before.getLong(3)) {
+                throw new IOException("Дата изменения не прошла проверку.");
+            }
+        }
+        return current;
+    }
+
+    private void persistRenamed(Uri uri) {
+        if (DocumentsContract.isTreeUri(uri)) return;
+        try {
+            resolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (SecurityException ignored) {
+            // The provider may only transfer a session grant.
+        }
+    }
+
+    private String migrateBackup(Uri oldUri, Uri newUri) throws Exception {
+        if (identity(oldUri).equals(identity(newUri))) return "";
+        File old = new File(python().callAttr("backup_path", backups.getPath(), identity(oldUri)).toString());
+        if (!old.isFile()) return "";
+        File target = new File(python().callAttr("backup_path", backups.getPath(), identity(newUri)).toString());
+        return !target.exists() && old.renameTo(target) ? "" : "Резервная копия сохранена под прежним именем.";
     }
 
     Artwork prepareArtwork(Uri uri, String signature) throws IOException {

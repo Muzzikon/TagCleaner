@@ -65,6 +65,7 @@ public final class MainActivity extends Activity {
     private static final String NIGHT_MODE = "night_mode";
     private static final String[] THEMES = {"Как в системе", "Светлая", "Тёмная"};
 
+    private static Workspace session;
     private Workspace state;
     private AlertDialog coverPreviewDialog;
     private LinearLayout root, body, library, inspector, detailContent, statusBar, libraryFilters, libraryTools;
@@ -107,8 +108,10 @@ public final class MainActivity extends Activity {
     public void onCreate(Bundle saved) {
         super.onCreate(saved);
         state = (Workspace) getLastNonConfigurationInstance();
+        if (state == null) state = session;
         boolean fresh = state == null;
-        if (fresh) state = new Workspace(getApplicationContext());
+        if (fresh) session = state = new Workspace(getApplicationContext());
+        tab = state.editorTab;
         if (saved != null) {
             tab = saved.getInt("tab");
             if (fresh) {
@@ -117,11 +120,11 @@ public final class MainActivity extends Activity {
                 state.listIndex = saved.getInt("position");
                 state.listOffset = saved.getInt("offset");
                 String selected = saved.getString("selected");
-                if (selected != null) state.reopen = Uri.parse(selected);
+                state.reopen = selected == null ? null : Uri.parse(selected);
             }
         }
         build();
-        if (fresh) state.load();
+        if (fresh) state.restoreLibrary();
     }
 
     @Override
@@ -140,6 +143,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         rememberListPosition();
+        state.rememberView(tab);
         state.listener = null;
         super.onStop();
     }
@@ -150,7 +154,6 @@ public final class MainActivity extends Activity {
         if (backRegistered && Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
-        if (isFinishing()) state.close();
         super.onDestroy();
     }
 
@@ -532,6 +535,11 @@ public final class MainActivity extends Activity {
             state.releaseNotice = null;
             showReleasePreview(choice);
         }
+        if (state.renameNotice != null) {
+            String name = state.renameNotice;
+            state.renameNotice = null;
+            showRenamePreview(name);
+        }
         if (state.showCoverResults) {
             state.showCoverResults = false;
             showCoverOptions();
@@ -668,8 +676,13 @@ public final class MainActivity extends Activity {
         }
         addTagGroup("Трек и участники", 0, 1, 7);
         addTagGroup("Альбом и нумерация", 2, 3, 4, 5, 6);
-        action("Очистить текст тегов", false, state::clean);
+        action("Очистить и оформить теги", false, state::clean);
         action("Заполнить из имени файла", false, this::fillFromFilename);
+        action("Переименовать файл по тегам", false, () -> {
+            if (hasTagChanges()) {
+                state.setMessage("Сначала подтвердите изменения тегов галочкой.");
+            } else state.suggestRename();
+        });
         if (data.row().track.writable()) action("Сохранить копию", false, () -> export(false));
         showBackupAction(data);
         action("Открыть заново", false, () -> confirmDiscard(state::refreshTrack));
@@ -725,7 +738,29 @@ public final class MainActivity extends Activity {
         Workspace.put(state.draft, "artist", parts[0].trim());
         Workspace.put(state.draft, "title", parts[1].trim());
         state.detailRevision++;
-        state.setMessage("Проверьте исполнителя и название в черновике.");
+        state.clean();
+    }
+
+    private void showRenamePreview(String suggested) {
+        if (state.detail == null) return;
+        String original = state.detail.row().track.name();
+        var content = column();
+        content.setPadding(dp(20), dp(8), dp(20), 0);
+        add(content, label("Текущее имя", 13, R.color.muted, true), 0, 3, 0);
+        add(content, label(original, 15, R.color.text, false), 0, 12, 0);
+        EditText name = catalogField(content, "Новое имя файла", suggested);
+        var dialog = new AlertDialog.Builder(this).setTitle("Переименовать по тегам")
+                .setView(editionScroll(content)).setNegativeButton("Отмена", null)
+                .setPositiveButton("Переименовать", null).create();
+        dialog.show();
+        Button apply = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        apply.setEnabled(!original.equals(suggested));
+        watch(name, text -> apply.setEnabled(!text.isEmpty() && !text.equals(original)));
+        apply.setOnClickListener(view -> {
+            dialog.dismiss();
+            hideKeyboard();
+            state.rename(name.getText().toString());
+        });
     }
 
     private void showCover(Workspace.Detail data) {
@@ -773,9 +808,8 @@ public final class MainActivity extends Activity {
         if (state.detail == null || state.busy) return;
         var form = column();
         form.setPadding(dp(20), dp(12), dp(20), 0);
-        if (covers) {
-            add(form, label("Cover Art Archive · Apple Music · Deezer", 13, R.color.muted, false), 0, 10, 0);
-        }
+        add(form, label((covers ? "Cover Art Archive" : "MusicBrainz") + " · Apple Music · Deezer",
+                13, R.color.muted, false), 0, 10, 0);
         String title = state.draft.optString("title").trim(), artist = state.draft.optString("artist").trim();
         String file = state.detail.row().track.name();
         String[] parts = file.substring(0, file.lastIndexOf('.')).split("\\s+[-–—]\\s+", 2);

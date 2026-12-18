@@ -14,7 +14,9 @@ from mutagen.id3 import ID3
 from mutagen.mp4 import MP4
 
 from core.cover_tags import pictures, set_front_cover
+from core.filename_rules import suggested_filename, validate_filename
 from core.local_cleanup import clean_local_text
+from core.naming import canonical_album_name, canonical_artist_credit, canonical_artist_name, canonical_track_title
 from core.tag_access import SUPPORTED_EXTENSIONS, read_value, read_values, write_value
 
 FIELDS = ('title', 'artist', 'album', 'albumartist', 'date', 'tracknumber', 'discnumber', 'remixer')
@@ -76,8 +78,33 @@ def inspect(descriptor, name, artwork_path=''):
 
 
 def cleanup(values):
-    return json.dumps({name: clean_local_text(value) if name in ('title', 'artist', 'album', 'albumartist', 'remixer')
-                       else value for name, value in json.loads(values).items()})
+    def format_value(name, value):
+        if name == 'title':
+            return canonical_track_title(clean_local_text(value))
+        if name == 'album':
+            return canonical_album_name(clean_local_text(value))
+        if name in ('artist', 'albumartist', 'remixer'):
+            return canonical_artist_name(canonical_artist_credit(clean_local_text(value)))
+        return value
+
+    return json.dumps({name: format_value(name, value) for name, value in json.loads(values).items()})
+
+
+def rename_suggestion(filename, values):
+    tags = json.loads(values)
+    if not tags.get('artist', '').strip() or not tags.get('title', '').strip():
+        raise ValueError('В записанных тегах не хватает исполнителя или названия.')
+    suggested = Path(suggested_filename({**tags, 'path': filename}))
+    stem, suffix = suggested.stem, suggested.suffix
+    while len((stem + suffix).encode('utf-8')) > 255:
+        stem = stem[:-1]
+    return check_filename(filename, stem.rstrip(' .') + suffix)
+
+
+def check_filename(original, name):
+    if len(name.encode('utf-8')) > 255:
+        raise ValueError('Имя файла слишком длинное для хранилища Android.')
+    return validate_filename(name, Path(original).suffix)
 
 
 def backup_path(directory, uri):

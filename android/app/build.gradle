@@ -11,8 +11,8 @@ android {
         applicationId 'io.github.muzzikon.tagcleaner'
         minSdk 24
         targetSdk 36
-        versionCode 13
-        versionName '1.3.4'
+        versionCode 14
+        versionName '1.4.0'
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
     compileOptions {
@@ -27,7 +27,8 @@ android {
 def sharedPython = layout.buildDirectory.dir('generated/sharedPython')
 def stageSharedPython = tasks.register('stageSharedPython', Sync) {
     from(rootProject.file('../core')) {
-        include 'tag_access.py', 'extra_tags.py', 'local_cleanup.py', 'cover_tags.py'
+        include 'tag_access.py', 'extra_tags.py', 'local_cleanup.py', 'cover_tags.py',
+                'naming.py', 'verified_spellings.py', 'filename_rules.py'
         into 'core'
     }
     into sharedPython

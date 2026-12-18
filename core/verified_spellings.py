@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Explicit artist spelling corrections, backed by primary sources.
 
 Do not infer artist identity or split names at commas here.

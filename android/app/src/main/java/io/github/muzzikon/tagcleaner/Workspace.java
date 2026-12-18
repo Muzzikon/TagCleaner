@@ -33,8 +33,8 @@ final class Workspace {
     static final String[] FILTERS = {"Все треки", "С обложкой", "Не обработаны", "Обложка не найдена", "Очередь обложек", "Ошибки"};
 
     static final class Row {
-        final Documents.Track track;
-        final String key;
+        Documents.Track track;
+        String key;
         Documents.Tags tags;
         String error;
         boolean noCandidate;
@@ -63,6 +63,7 @@ final class Workspace {
     record StorageRequest(Runnable retry, boolean copy) {}
     private record Opened(Detail detail, Bitmap queuedPreview) {}
     private record Saved(Documents.Save result, Detail refreshed) {}
+    private record Renamed(Documents.Rename result, Detail refreshed) {}
     private record Scan(Row row, Documents.Tags tags, String error) {}
     private record BatchRow(Row row, Documents.Artwork artwork) {}
 
@@ -74,11 +75,16 @@ final class Workspace {
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
+    private final AtomicBoolean reconcileCancelled = new AtomicBoolean();
     private final Documents files;
     private final TrackOrder trackOrder;
+    private final LibraryIndex libraryIndex;
     private final ReleaseCatalog catalog;
     private final SharedPreferences preferences;
     private final SharedPreferences coverVerdicts;
+    private boolean indexed;
+    private int persistedRevision = -1;
+    int editorTab;
 
     Runnable listener;
     Uri folder;
@@ -94,6 +100,7 @@ final class Workspace {
     List<ReleaseCatalog.Edition> releases = new ArrayList<>();
     ReleaseCatalog.Edition chosenEdition;
     ReleaseCatalog.Choice releaseNotice;
+    String renameNotice;
     boolean showReleaseResults, showCoverResults;
     JSONObject draft = new JSONObject();
     boolean busy;
@@ -113,8 +120,16 @@ final class Workspace {
         files = new Documents(context);
         catalog = new ReleaseCatalog(context.getCacheDir());
         trackOrder = new TrackOrder(files, context.getFilesDir());
+        libraryIndex = new LibraryIndex(context.getFilesDir());
         preferences = context.getSharedPreferences("workspace", Context.MODE_PRIVATE);
         coverVerdicts = context.getSharedPreferences("cover_verdicts", Context.MODE_PRIVATE);
+        editorTab = preferences.getInt("editor_tab", 0);
+        search = preferences.getString("search", "");
+        filter = Math.max(0, Math.min(FILTERS.length - 1, preferences.getInt("filter", 0)));
+        listIndex = preferences.getInt("position", 0);
+        listOffset = preferences.getInt("offset", 0);
+        String selected = preferences.getString("selected", "");
+        if (!selected.isEmpty()) reopen = Uri.parse(selected);
         String tree = preferences.getString("folder", "");
         if (!tree.isEmpty()) folder = Uri.parse(tree);
         try {
@@ -134,6 +149,14 @@ final class Workspace {
         }
     }
 
+    void rememberView(int tab) {
+        editorTab = tab;
+        preferences.edit().putInt("editor_tab", tab).putString("search", search).putInt("filter", filter)
+                .putInt("position", listIndex).putInt("offset", listOffset)
+                .putString("selected", showDetail && detail != null ? detail.row().track.uri().toString() : "")
+                .apply();
+    }
+
     void setSource(Uri folder, List<Uri> pickedFiles) {
         this.folder = folder;
         this.pickedFiles = pickedFiles;
@@ -147,8 +170,110 @@ final class Workspace {
         load();
     }
 
+    private String sourceKey() {
+        var items = new JSONArray();
+        for (Uri uri : pickedFiles) items.put(uri.toString());
+        return folder == null ? items.toString() : folder.toString();
+    }
+
+    void restoreLibrary() {
+        if (folder == null && pickedFiles.isEmpty()) return;
+        String source = sourceKey();
+        submit("Восстанавливаем библиотеку…", false, () ->
+                trackOrder.recover().isEmpty() ? libraryIndex.read(source) : null, entries -> {
+            if (entries == null) {
+                load();
+                return;
+            }
+            for (LibraryIndex.Entry entry : entries) {
+                Row row = new Row(entry.track());
+                if (entry.tags() != null) row.update(entry.tags());
+                row.error = entry.error();
+                row.noCandidate = entry.noCandidate();
+                rows.add(row);
+                byUri.put(row.track.uri(), row);
+            }
+            reorder();
+            indexed = true;
+            listRevision++;
+            persistedRevision = listRevision;
+            message = "";
+            reopenTrack();
+            if (!busy) reconcileLibrary();
+        });
+    }
+
+    private void reopenTrack() {
+        if (reopen == null) return;
+        Row row = byUri.get(reopen);
+        reopen = null;
+        if (row != null) open(row);
+    }
+
+    /** Compare document metadata in the background; only read audio that has changed. */
+    private void reconcileLibrary() {
+        reconcileCancelled.set(false);
+        String source = sourceKey();
+        Uri tree = folder;
+        List<Uri> selected = new ArrayList<>(pickedFiles);
+        int revision = listRevision;
+        var previous = new HashMap<Uri, LibraryIndex.Entry>();
+        for (Row row : rows) previous.put(row.track.uri(), snapshot(row));
+        WORKER.execute(() -> {
+            try {
+                List<Documents.Track> tracks = tree == null ? files.fromFiles(selected, reconcileCancelled::get)
+                        : files.fromTree(tree, reconcileCancelled::get);
+                if (reconcileCancelled.get()) return;
+                var changed = new ArrayList<LibraryIndex.Entry>();
+                boolean different = tracks.size() != previous.size();
+                for (Documents.Track track : tracks) {
+                    if (reconcileCancelled.get()) return;
+                    LibraryIndex.Entry old = previous.get(track.uri());
+                    if (old != null && track.equals(old.track())) {
+                        changed.add(old);
+                        continue;
+                    }
+                    different = true;
+                    try {
+                        changed.add(new LibraryIndex.Entry(track, files.inspect(track, false), null, false));
+                    } catch (Exception error) {
+                        changed.add(new LibraryIndex.Entry(track, null, errorText(error), false));
+                    }
+                }
+                if (!different) return;
+                ui.post(() -> {
+                    if (reconcileCancelled.get() || busy || detail != null || revision != listRevision
+                            || !source.equals(sourceKey())) return;
+                    rows.clear();
+                    byUri.clear();
+                    for (LibraryIndex.Entry entry : changed) {
+                        Row row = new Row(entry.track());
+                        if (entry.tags() != null) {
+                            row.update(entry.tags());
+                            loadVerdict(row, entry.tags());
+                        }
+                        row.error = entry.error();
+                        rows.add(row);
+                        byUri.put(row.track.uri(), row);
+                    }
+                    reorder();
+                    listRevision++;
+                    notifyChange();
+                });
+            } catch (Exception error) {
+                Log.w("TagCleaner", "Could not refresh the cached library", error);
+            }
+        });
+    }
+
+    private static LibraryIndex.Entry snapshot(Row row) {
+        return new LibraryIndex.Entry(new Documents.Track(row.track.uri(), row.track.name(), row.modified,
+                row.track.writable()), row.tags, row.error, row.noCandidate);
+    }
+
     void load() {
         if (busy || (folder == null && pickedFiles.isEmpty())) return;
+        indexed = false;
         detail = null;
         queued = null;
         resetCatalog();
@@ -193,16 +318,13 @@ final class Workspace {
             return new ScanSummary(done, recovery);
         }, scan -> {
             reorder();
+            indexed = !cancelled.get();
             listRevision++;
             message = !scan.recovery().isEmpty() ? scan.recovery()
                     : cancelled.get() ? "Сканирование остановлено · проверено " + scan.done() + " из " + rows.size()
                     : rows.isEmpty() ? "Аудиофайлы поддерживаемых форматов не найдены."
                     : failures() == 0 ? "" : "Не удалось прочитать: " + failures();
-            if (reopen != null) {
-                Row row = byUri.get(reopen);
-                reopen = null;
-                if (row != null) open(row);
-            }
+            reopenTrack();
         });
     }
 
@@ -402,6 +524,70 @@ final class Workspace {
         });
     }
 
+    void suggestRename() {
+        if (detail == null || detail.readFailure() != null || busy) return;
+        Detail selected = detail;
+        submit("Подготавливаем новое имя…", false,
+                () -> files.renameSuggestion(selected.row().track, selected.tags().fields()), name -> {
+            renameNotice = name;
+            message = "";
+        });
+    }
+
+    void rename(String name) {
+        if (detail == null || detail.readFailure() != null || busy) return;
+        Detail selected = detail;
+        Row row = selected.row();
+        Documents.Track old = row.track;
+        String oldKey = row.key;
+        submit("Переименовываем файл…", false, () -> {
+            Documents.Rename result = files.rename(old, selected.tags().signature(), name);
+            Row replacement = new Row(result.track());
+            try {
+                return new Renamed(result, readDetail(replacement));
+            } catch (Exception error) {
+                return new Renamed(result, new Detail(replacement, new Documents.Tags(selected.tags().fields(),
+                        selected.tags().duration(), selected.tags().hasCover(), result.signature(),
+                        selected.tags().modified(), selected.tags().preview()), false, errorText(error)));
+            }
+        }, renamed -> {
+            Documents.Rename result = renamed.result();
+            Detail refreshed = renamed.refreshed();
+            byUri.remove(old.uri());
+            row.track = result.track();
+            row.key = Documents.identity(row.track.uri());
+            byUri.put(row.track.uri(), row);
+            if (folder == null && !old.uri().equals(row.track.uri())) {
+                for (int i = 0; i < pickedFiles.size(); i++) {
+                    if (pickedFiles.get(i).equals(old.uri())) pickedFiles.set(i, row.track.uri());
+                }
+                var items = new JSONArray();
+                for (Uri uri : pickedFiles) items.put(uri.toString());
+                preferences.edit().putString("files", items.toString()).apply();
+            }
+            Documents.Artwork previous = queue.remove(oldKey);
+            if (previous != null) {
+                String signature = previous.signature().equals(selected.tags().signature()) && refreshed.readFailure() == null
+                        ? refreshed.tags().signature() : previous.signature();
+                Documents.Artwork next = new Documents.Artwork(previous.file(), previous.mime(), previous.width(),
+                        previous.height(), signature);
+                queue.put(row.key, next);
+                if (queued != null) queued = new PreparedCover(next, queued.preview());
+                saveQueue();
+            }
+            String verdict = coverVerdicts.getString(oldKey, "");
+            if (verdict.equals(selected.tags().signature()) && refreshed.readFailure() == null) {
+                coverVerdicts.edit().remove(oldKey).putString(row.key, refreshed.tags().signature()).apply();
+            }
+            detail = new Detail(row, refreshed.tags(), refreshed.backup(), refreshed.readFailure());
+            setDraftFromTags();
+            reorder();
+            rememberView(editorTab);
+            message = result.warning().isEmpty() ? "Имя файла обновлено. Дата изменения сохранена."
+                    : result.warning();
+        });
+    }
+
     void save(Uri export, boolean coverOnly) {
         if (detail == null || detail.readFailure() != null || busy) return;
         Detail selected = detail;
@@ -412,7 +598,13 @@ final class Workspace {
             return;
         }
         submit(export == null ? "Сохраняем теги…" : "Сохраняем копию…", false, () -> {
-            Documents.Save result = files.edit(selected.row().track, selected.tags().signature(), updates, cover, export);
+            JSONObject changed = new JSONObject();
+            for (String field : FIELDS) {
+                if (updates.has(field) && !updates.optString(field).equals(selected.tags().fields().optString(field))) {
+                    put(changed, field, updates.optString(field));
+                }
+            }
+            Documents.Save result = files.edit(selected.row().track, selected.tags().signature(), files.clean(changed), cover, export);
             return new Saved(result, result == Documents.Save.UPDATED ? readDetail(selected.row()) : null);
         }, saved -> {
             if (saved.refreshed() != null) {
@@ -421,6 +613,9 @@ final class Workspace {
                 }
                 detail = saved.refreshed();
                 setDraftFromTags();
+            } else if (saved.result() == Documents.Save.UNCHANGED) {
+                draft = fieldsCopy(selected.tags().fields());
+                detailRevision++;
             }
             if (saved.result() == Documents.Save.ACCESS_REQUIRED) {
                 storageNotice = new StorageRequest(export == null ? () -> {
@@ -510,7 +705,7 @@ final class Workspace {
 
     void searchReleases(ReleaseCatalog.Query query) {
         if (detail == null || busy) return;
-        submit("Ищем релизы в MusicBrainz и Apple Music…", true, () -> catalog.releases(query, cancelled::get), result -> {
+        submit("Ищем релизы в трёх каталогах…", true, () -> catalog.releases(query, cancelled::get), result -> {
             if (cancelled.get()) {
                 message = "Поиск остановлен.";
                 return;
@@ -526,7 +721,14 @@ final class Workspace {
 
     void resolveRelease(ReleaseCatalog.Edition edition) {
         if (detail == null || busy || !releases.contains(edition)) return;
-        submit("Читаем треклист релиза…", true, () -> catalog.resolve(edition, cancelled::get), choice -> {
+        submit("Читаем треклист релиза…", true, () -> {
+            ReleaseCatalog.Choice choice = catalog.resolve(edition, cancelled::get);
+            if (choice == null) return null;
+            JSONObject formatted = files.clean(new JSONObject(choice.tags()));
+            var tags = new LinkedHashMap<String, String>();
+            for (String field : FIELDS) tags.put(field, formatted.optString(field));
+            return new ReleaseCatalog.Choice(choice.edition(), tags, choice.barcode());
+        }, choice -> {
             if (cancelled.get()) message = "Запрос остановлен.";
             else {
                 releaseNotice = choice;
@@ -791,6 +993,7 @@ final class Workspace {
 
     private <T> void submit(String progress, boolean canCancel, Task<T> task, Consumer<T> success) {
         if (busy) return;
+        reconcileCancelled.set(true);
         busy = true;
         this.canCancel = canCancel;
         cancelled.set(false);
@@ -818,7 +1021,16 @@ final class Workspace {
         notifyChange();
     }
 
-    void notifyChange() { if (listener != null) listener.run(); }
+    void notifyChange() {
+        if (indexed && !busy && persistedRevision != listRevision) {
+            persistedRevision = listRevision;
+            String source = sourceKey();
+            var entries = new ArrayList<LibraryIndex.Entry>(rows.size());
+            for (Row row : rows) entries.add(snapshot(row));
+            WORKER.execute(() -> libraryIndex.write(source, entries));
+        }
+        if (listener != null) listener.run();
+    }
 
     static JSONObject fieldsCopy(JSONObject source) {
         var result = new JSONObject();

@@ -35,7 +35,7 @@ final class ReleaseCatalog {
     private static final String APPLE = "https://itunes.apple.com/";
     private static final String ARCHIVE = "https://coverartarchive.org/";
     private static final String DEEZER = "https://api.deezer.com/";
-    private static final String USER_AGENT = "TagCleanerAndroid/1.3.2 (https://github.com/Muzzikon/TagCleaner)";
+    private static final String USER_AGENT = "TagCleanerAndroid/1.4.0 (https://github.com/Muzzikon/TagCleaner)";
     private static final int JSON_LIMIT = 4 * 1024 * 1024;
     private static final int COVERS_PER_PROVIDER = 3;
     private static final Pattern MBID = Pattern.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
@@ -43,7 +43,8 @@ final class ReleaseCatalog {
     private static final Pattern APPLE_ART_SIZE = Pattern.compile("/\\d+x\\d+bb\\.");
     private static final Pattern REMIXER = Pattern.compile("[\\[(]([^()\\[\\]]+)\\s+remix[\\])]", Pattern.CASE_INSENSITIVE);
     private static final Pattern NON_WORD = Pattern.compile("[^\\p{L}\\p{M}\\p{N}]+");
-    private static final Pattern ARTIST_JOIN = Pattern.compile("(?i)\\s*(?:&|,|;|\\s+and\\s+|\\s+with\\s+|\\s+feat\\.?\\s+)\\s*");
+    private static final Pattern ARTIST_JOIN = Pattern.compile("(?i)\\s*(?:&|,|;|\\s+(?:and|with|x|×|vs\\.?|feat\\.?|ft\\.?|featuring)\\s+)\\s*");
+    private static final Pattern DASH_REMIX = Pattern.compile("\\s+[-–—]\\s+([^()\\[\\]]+?)\\s+remix\\s*$", Pattern.CASE_INSENSITIVE);
 
     enum Provider {
         BRAINZ("MusicBrainz"), APPLE("Apple Music"), DEEZER("Deezer");
@@ -74,10 +75,15 @@ final class ReleaseCatalog {
     Result<Edition> releases(Query query, BooleanSupplier cancelled) {
         var matches = new ArrayList<Edition>();
         var failures = new ArrayList<String>();
-        for (Provider provider : new Provider[]{Provider.BRAINZ, Provider.APPLE}) {
+        for (Provider provider : Provider.values()) {
             if (cancelled.getAsBoolean()) break;
             try {
-                List<Edition> found = provider == Provider.BRAINZ ? brainz(query, cancelled) : apple(query, cancelled);
+                List<Edition> found = switch (provider) {
+                    case BRAINZ -> brainz(query, cancelled);
+                    case APPLE -> apple(query, cancelled);
+                    case DEEZER -> deezerTracks(query, cancelled).stream().map(CoverLinks::edition)
+                            .collect(java.util.stream.Collectors.toList());
+                };
                 matches.addAll(found.subList(0, Math.min(14, found.size())));
             } catch (Exception error) {
                 Log.w("TagCleaner", "Release search failed for " + provider.label, error);
@@ -91,8 +97,13 @@ final class ReleaseCatalog {
 
     private List<Edition> brainz(Query query, BooleanSupplier cancelled) throws Exception {
         String artist = lookupArtist(query);
-        String search = "recording:" + quote(query.title()) + " AND (artist:" + quote(artist)
-                + " OR artistname:" + quote(artist) + ")";
+        String artists = "artist:" + quote(artist) + " OR artistname:" + quote(artist);
+        String[] parts = ARTIST_JOIN.split(artist);
+        if (parts.length > 1) {
+            String primary = quote(parts[0].trim());
+            artists += " OR artist:" + primary + " OR artistname:" + primary;
+        }
+        String search = "recording:" + quote(query.title()) + " AND (" + artists + ")";
         if (!query.edition().isEmpty()) search += " AND release:" + quote(query.edition());
         JSONObject data = brainzJson("recording?fmt=json&limit=50&query=" + encode(search), cancelled);
         var matches = new LinkedHashMap<String, Edition>();
@@ -132,6 +143,28 @@ final class ReleaseCatalog {
         String term = lookupArtist(query) + " " + query.title();
         JSONObject data = json(APPLE + "search?media=music&entity=song&country=US&limit=60&term=" + encode(term));
         var found = new LinkedHashMap<String, CoverLinks>();
+        collectAppleTracks(query, data, found);
+        if (found.isEmpty() && !cancelled.getAsBoolean()) {
+            String primary = ARTIST_JOIN.split(lookupArtist(query))[0].trim();
+            JSONObject artists = json(APPLE + "search?media=music&entity=musicArtist&attribute=artistTerm&country=US&limit=20&term="
+                    + encode(primary));
+            int inspected = 0;
+            for (JSONObject artist : objects(artists.optJSONArray("results"))) {
+                String id = value(artist, "artistId");
+                if (STORE_ID.matcher(id).matches() && key(primary).equals(key(value(artist, "artistName")))) {
+                    if (cancelled.getAsBoolean() || inspected++ >= 3) break;
+                    collectAppleTracks(query, json(APPLE + "lookup?id=" + id
+                            + "&entity=song&sort=recent&limit=100&country=US"), found);
+                    if (!found.isEmpty()) break;
+                }
+            }
+        }
+        var result = new ArrayList<>(found.values());
+        result.sort(Comparator.comparing(CoverLinks::edition, priority(query)));
+        return result;
+    }
+
+    private void collectAppleTracks(Query query, JSONObject data, Map<String, CoverLinks> found) {
         for (JSONObject track : objects(data.optJSONArray("results"))) {
             String id = value(track, "collectionId"), song = value(track, "trackId");
             String title = value(track, "trackName"), artist = value(track, "artistName");
@@ -143,16 +176,13 @@ final class ReleaseCatalog {
                     title, artist, track.optLong("trackTimeMillis"), "", true);
             found.putIfAbsent(id + "/" + song, new CoverLinks(edition, appleArtwork(track)));
         }
-        var result = new ArrayList<>(found.values());
-        result.sort(Comparator.comparing(CoverLinks::edition, priority(query)));
-        return result;
     }
 
     Choice resolve(Edition edition, BooleanSupplier cancelled) throws Exception {
         return switch (edition.provider()) {
             case BRAINZ -> brainzChoice(edition, cancelled);
             case APPLE -> appleChoice(edition);
-            case DEEZER -> throw new IOException("Deezer используется для поиска обложек.");
+            case DEEZER -> deezerChoice(edition);
         };
     }
 
@@ -192,6 +222,24 @@ final class ReleaseCatalog {
                 number(track.optInt("discNumber"), discs), "");
     }
 
+    private Choice deezerChoice(Edition edition) throws Exception {
+        JSONObject track = json(DEEZER + "track/" + edition.trackId());
+        JSONObject album = json(DEEZER + "album/" + edition.id());
+        if (!edition.trackId().equals(value(track, "id")) || !edition.id().equals(value(album, "id"))
+                || !edition.id().equals(value(track.optJSONObject("album"), "id"))) {
+            throw new IOException("Deezer не вернул выбранный трек и релиз.");
+        }
+        int discs = 0;
+        JSONArray tracks = album.optJSONObject("tracks") == null ? null : album.optJSONObject("tracks").optJSONArray("data");
+        for (JSONObject item : objects(tracks)) discs = Math.max(discs, item.optInt("disk_number"));
+        String albumArtist = deezerCredit(album);
+        return choice(edition, deezerTitle(track), deezerCredit(track), value(album, "title"),
+                albumArtist, date(value(album, "release_date")), number(track.optInt("track_position"),
+                discs == 1 || album.optInt("nb_tracks") == 1 ? album.optInt("nb_tracks") : 0),
+                number(track.optInt("disk_number"), album.optInt("nb_tracks") == 1 ? 1 : discs),
+                value(album, "upc"));
+    }
+
     private static Choice choice(Edition edition, String title, String artist, String album, String albumArtist,
                                  String date, String track, String disc, String barcode) {
         var fields = new LinkedHashMap<String, String>();
@@ -218,7 +266,8 @@ final class ReleaseCatalog {
                             : Collections.singletonList(selected);
                     archiveCovers(editions, results, warnings, cancelled);
                 } else {
-                    List<CoverLinks> matches = provider == Provider.DEEZER ? deezerTracks(query)
+                    List<CoverLinks> matches = provider == Provider.DEEZER
+                            ? selected == null ? deezerTracks(query, cancelled) : deezerAlbum(selected)
                             : selected == null ? appleTracks(query, cancelled) : appleAlbum(selected);
                     storeCovers(matches, results, warnings, cancelled);
                 }
@@ -348,30 +397,86 @@ final class ReleaseCatalog {
                 APPLE_ART_SIZE.matcher(image).replaceFirst("/600x600bb."), image};
     }
 
-    private List<CoverLinks> deezerTracks(Query query) throws Exception {
+    private List<CoverLinks> deezerTracks(Query query, BooleanSupplier cancelled) throws Exception {
+        if (cancelled.getAsBoolean()) return Collections.emptyList();
         String term = lookupArtist(query) + " " + query.title();
         JSONObject data = json(DEEZER + "search?limit=30&q=" + encode(term));
         if (data.optJSONArray("data") == null) throw new IOException("Нет ответа Deezer.");
-        var result = new ArrayList<CoverLinks>();
-        for (JSONObject track : objects(data.optJSONArray("data"))) {
+        var raw = new ArrayList<>(objects(data.optJSONArray("data")));
+        Exception partialFailure = null;
+        String[] parts = ARTIST_JOIN.split(lookupArtist(query));
+        if (parts.length > 1 && !cancelled.getAsBoolean()) {
+            try {
+                JSONObject fallback = json(DEEZER + "search?limit=30&q=" + encode(parts[0].trim() + " " + query.title()));
+                if (fallback.optJSONArray("data") == null) throw new IOException("Нет ответа Deezer.");
+                raw.addAll(objects(fallback.optJSONArray("data")));
+            } catch (Exception error) {
+                partialFailure = error;
+            }
+        }
+        var result = new LinkedHashMap<String, CoverLinks>();
+        int detailRequests = 0;
+        for (JSONObject track : raw) {
+            if (cancelled.getAsBoolean()) break;
             JSONObject album = track.optJSONObject("album");
             String albumId = value(album, "id"), trackId = value(track, "id"), name = value(album, "title");
-            String title = value(track, "title"), version = value(track, "title_version");
-            if (!version.isEmpty() && !key(title).contains(key(version))) title += " " + version;
-            String artist = value(track.optJSONObject("artist"), "name");
+            String title = deezerTitle(track);
+            String artist = value(track.optJSONObject("artist"), "name"), releaseDate = date(value(track, "release_date"));
             if (!STORE_ID.matcher(trackId).matches() || !STORE_ID.matcher(albumId).matches()
-                    || !matches(query, title, artist) || !editionMatches(query, name)) continue;
-            var addresses = new LinkedHashSet<String>();
-            for (String size : new String[]{"cover_xl", "cover_big", "cover_medium"}) {
-                String address = value(album, size);
-                if (imageHost(address, "dzcdn.net")) addresses.add(address);
+                    || !titleKey(query.title()).equals(titleKey(title)) || !editionMatches(query, name)
+                    || result.containsKey(trackId)) continue;
+            if (!matches(query, title, artist) && artistKeys(query.artist()).contains(key(artist))
+                    && detailRequests++ < 6) {
+                try {
+                    JSONObject detail = json(DEEZER + "track/" + trackId);
+                    if (trackId.equals(value(detail, "id"))) {
+                        title = deezerTitle(detail);
+                        artist = deezerCredit(detail);
+                        releaseDate = date(value(detail, "release_date"));
+                    }
+                } catch (Exception error) {
+                    partialFailure = error;
+                }
             }
-            var edition = new Edition(Provider.DEEZER, albumId, trackId, name, "", "", "", title, artist,
+            if (!matches(query, title, artist)) continue;
+            var edition = new Edition(Provider.DEEZER, albumId, trackId, name, releaseDate, "", "", title, artist,
                     track.optLong("duration") * 1000, "", true);
-            result.add(new CoverLinks(edition, addresses.toArray(new String[0])));
+            result.put(trackId, new CoverLinks(edition, deezerArtwork(album)));
         }
-        result.sort(Comparator.comparing(CoverLinks::edition, priority(query)));
-        return result;
+        if (result.isEmpty() && partialFailure != null) throw partialFailure;
+        var matches = new ArrayList<>(result.values());
+        matches.sort(Comparator.comparing(CoverLinks::edition, priority(query)));
+        return matches;
+    }
+
+    private List<CoverLinks> deezerAlbum(Edition edition) throws Exception {
+        JSONObject album = json(DEEZER + "album/" + edition.id());
+        return edition.id().equals(value(album, "id"))
+                ? Collections.singletonList(new CoverLinks(edition, deezerArtwork(album))) : Collections.emptyList();
+    }
+
+    private static String[] deezerArtwork(JSONObject album) {
+        var addresses = new LinkedHashSet<String>();
+        for (String size : new String[]{"cover_xl", "cover_big", "cover_medium"}) {
+            String address = value(album, size);
+            if (imageHost(address, "dzcdn.net")) addresses.add(address);
+        }
+        return addresses.toArray(new String[0]);
+    }
+
+    private static String deezerTitle(JSONObject track) {
+        String title = value(track, "title"), version = value(track, "title_version");
+        return version.isEmpty() || key(version).equals("original mix") || key(title).contains(key(version))
+                ? title : title + " (" + version + ")";
+    }
+
+    private static String deezerCredit(JSONObject item) {
+        var names = new LinkedHashSet<String>();
+        for (JSONObject contributor : objects(item.optJSONArray("contributors"))) {
+            String role = value(contributor, "role"), name = value(contributor, "name");
+            if (!name.isEmpty() && ("Main".equalsIgnoreCase(role) || "Featured".equalsIgnoreCase(role))) names.add(name);
+        }
+        return names.isEmpty() ? value(item.optJSONObject("artist"), "name") : String.join(" & ", names);
     }
 
     private static boolean imageHost(String address, String domain) {
@@ -384,8 +489,23 @@ final class ReleaseCatalog {
     }
 
     static boolean matches(Query query, String title, String artist) {
-        return titleKey(query.title()).equals(titleKey(title)) && (key(query.artist()).equals(key(artist))
-                || (!remixer(title).isEmpty() && key(lookupArtist(query)).equals(key(withoutRemixer(artist, remixer(title))))));
+        return titleKey(query.title()).equals(titleKey(title)) && (sameArtists(query.artist(), artist)
+                || (!remixer(title).isEmpty() && sameArtists(lookupArtist(query), withoutRemixer(artist, remixer(title)))));
+    }
+
+    private static Set<String> artistKeys(String artists) {
+        var keys = new LinkedHashSet<String>();
+        for (String name : ARTIST_JOIN.split(artists)) {
+            String normalized = key(name);
+            if (!normalized.isEmpty()) keys.add(normalized);
+        }
+        return keys;
+    }
+
+    private static boolean sameArtists(String expected, String actual) {
+        if (key(expected).equals(key(actual))) return true;
+        Set<String> names = artistKeys(expected);
+        return names.size() > 1 && names.equals(artistKeys(actual));
     }
 
     private static String lookupArtist(Query query) { return withoutRemixer(query.artist(), remixer(query.title())); }
@@ -397,19 +517,23 @@ final class ReleaseCatalog {
         for (String part : ARTIST_JOIN.split(artist)) {
             if (!key(part).replace(" ", "").equals(author)) parts.add(part);
         }
-        return parts.size() == 1 ? parts.get(0) : artist;
+        return !parts.isEmpty() && parts.size() < ARTIST_JOIN.split(artist).length ? String.join(" & ", parts) : artist;
     }
 
     private static String remixer(String title) {
         var match = REMIXER.matcher(title);
-        return match.find() ? match.group(1).trim() : "";
+        if (match.find()) return match.group(1).trim();
+        var dash = DASH_REMIX.matcher(title);
+        return dash.find() ? dash.group(1).trim() : "";
     }
 
     private static String titleKey(String title) {
+        title = title.replaceFirst("(?i)\\s*(?:\\(original\\s+mix\\)|\\[original\\s+mix\\]|[-–—]\\s*original\\s+mix)\\s*$", "");
+        title = DASH_REMIX.matcher(title).replaceFirst(" ($1 Remix)");
         var match = REMIXER.matcher(title);
         if (match.find()) {
             String author = key(match.group(1)).replace(" ", "");
-            title = title.substring(0, match.start(1)) + author + title.substring(match.end(1));
+            title = title.substring(0, match.start()) + " " + author + " remix " + title.substring(match.end());
         }
         return key(title);
     }
