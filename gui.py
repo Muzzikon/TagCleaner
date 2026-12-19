@@ -21,8 +21,8 @@ sys.path.insert(0, str(ROOT))
 PYTHON = str(ROOT / '.venv-audio' / 'Scripts' / 'python.exe') if getattr(sys, 'frozen', False) else sys.executable
 os.chdir(ROOT)
 TOKEN = secrets.token_urlsafe(32)
-UI_API_VERSION = 60
-UI_BUILD = '2026.11.22-cross-catalog-editions'
+UI_API_VERSION = 61
+UI_BUILD = '2026.12.19-desktop-audio-check'
 STATE = {'phase':'idle', 'message':'Выберите папку с музыкой', 'done':0, 'total':0,
          'files':[], 'results':[], 'roots':[], 'undo_delete':'', 'prompt':None, 'operations':[], 'log':[],
          'ui_api_version':UI_API_VERSION, 'ui_build':UI_BUILD}
@@ -205,11 +205,11 @@ def observe(process, preserve_visible=False):
                         raise ValueError('Несовместимый ui/worker.py. Обновите все файлы последнего патча и перезапустите приложение.')
                     STATE['message']='Ядро запущено. Подготовка списка файлов…'
                 elif kind=='progress':
-                    if e['stage'] in ('cover_search','cover_write','tag_recheck') and 'done' in e.get('details',{}):STATE.update(done=e['details']['done'],total=e['details']['total'])
+                    if e['stage'] in ('cover_search','cover_write','tag_recheck','audio_compare') and 'done' in e.get('details',{}):STATE.update(done=e['details']['done'],total=e['details']['total'])
                     if e['stage'] in ('audit_scanned','library_loaded'):STATE.update(done=e.get('details',{}).get('done',0),total=e.get('details',{}).get('total',0))
                     if e['stage']=='analysis_done' and STATE['phase']=='scanning':STATE['phase']='finishing'
                     if e['stage'] in ('plan_done','checkpoint_restored'): STATE['done']+=1
-                    names={'cache_maintenance':'Обслуживание временных данных','cover_search':'Проверяем обложки','cover_write':'Вшиваем обложки','tag_recheck':'Проверяем теги выделенных','release_search':'Поиск изданий','library_loaded':'Открываем локальные теги','audit_scanned':'Диагностика оформления','scanned':'Чтение тегов', 'fingerprint_done':'Аудиоотпечаток',
+                    names={'cache_maintenance':'Обслуживание временных данных','cover_search':'Проверяем обложки','cover_write':'Вшиваем обложки','tag_recheck':'Проверяем теги выделенных','audio_compare':'Сравниваем звучание','release_search':'Поиск изданий','library_loaded':'Открываем локальные теги','audit_scanned':'Диагностика оформления','scanned':'Чтение тегов', 'fingerprint_done':'Аудиоотпечаток',
                            'recognition_done':'Распознавание', 'plan_done':'Решение готово',
                            'checkpoint_restored':'Восстановлено', 'prepare_started':'Подготовка',
                            'run_configuration':'Сервисы настроены', 'analysis_done':'Все треки проверены. Формируем итоговый отчёт…',
@@ -259,6 +259,13 @@ def observe(process, preserve_visible=False):
                     message = f"Проверено тегов треков: {e['count']} · с замечаниями: {e['flagged']} · не прочитано: {e['errors']}."
                     STATE.update(phase='ready', message=message, action_error=None, tag_check_summary=summary,
                                  done=e['count'], total=e['count'])
+                elif kind=='audio_compared':
+                    message = ('Сравнение остановлено' if e['cancelled'] else 'Сравнение завершено') + f": {len(e['results'])} из {e['total']}."
+                    STATE.update(phase='ready', message=message, action_error=None, audit_cancelling=False,
+                                 done=len(e['results']), total=e['total'],
+                                 outcome={'operation_kind':'audio_compare','reference':e['reference'],
+                                          'results':e['results'],'cancelled':e['cancelled'],'total':e['total']},
+                                 outcome_revision=STATE.get('outcome_revision',0)+1)
                 elif kind in ('release_search_ready','releases_found'):
                     job=STATE.get('release_search_jobs',{}).get(e['path'])
                     if job and job['id']==e['request_id']:
@@ -306,10 +313,13 @@ def observe(process, preserve_visible=False):
                         STATE['cover_marked_paths']=e.get('marked_paths',[])
                 elif kind=='edited':
                     STATE['results'][e['index']]=e['item']
-                    STATE['results_revision']=STATE.get('results_revision',0)+1
+                    revision = STATE.get('results_revision', 0) + 1
+                    STATE['results_revision'] = revision
+                    COVER_ROW_CHANGES.append((revision, (e['index'],)))
                     STATE.update(phase='ready',action_error=None,message=e.get('message','Черновик обновлён; аудиофайл пока не изменён.'))
                 elif kind=='action_error':
                     STATE['cover_running']=False
+                    STATE['audit_cancelling']=False
                     if STATE.get('local_operation'):
                         STATE.update(phase='error',local_operation=None,refresh_requested=False,message=e['message'],action_error=e['message'],error_revision=STATE.get('error_revision',0)+1)
                     else:STATE.update(phase='ready',message=e['message'],action_error=e['message'],error_revision=STATE.get('error_revision',0)+1)
@@ -322,8 +332,12 @@ def observe(process, preserve_visible=False):
                     for result in e.get('results',[]):
                         if result.get('renamed'):
                             STATE['path_changes'][result['old_path']]=result['new_path']
-                            STATE['files']=[result['new_path'] if p==result['old_path'] else p for p in STATE['files']]
-                    STATE['results_revision']=STATE.get('results_revision',0)+1
+                    if STATE['path_changes']:
+                        STATE['files'] = [STATE['path_changes'].get(path, path) for path in STATE['files']]
+                    revision = STATE.get('results_revision', 0) + 1
+                    STATE['results_revision'] = revision
+                    if not STATE['path_changes']:
+                        COVER_ROW_CHANGES.append((revision, tuple(update['index'] for update in e.get('updates', []))))
                     STATE['outcome_revision']=STATE.get('outcome_revision',0)+1
                     STATE.update(phase='ready',message=(('Оформление: записано '+str(sum(bool(r.get('success')) for r in e.get('results',[])))+', ошибок '+str(sum(not r.get('success') for r in e.get('results',[])))+'. Диагностика обновлена.') if e.get('operation_kind')=='uniformity' else 'Отмечено исправленными: '+str(sum(bool(r.get('success')) for r in e.get('results',[])))+'.' if e.get('operation_kind')=='complete' else 'Переименование завершено.' if e.get('operation_kind')=='rename' else 'Запись завершена. Можно продолжать редактировать треки.'),
                                  outcome={**{k:v for k,v in e.items() if k!='updates'},**({'selected_count':STATE.get('preview_selected_count'),'skipped':STATE.get('skipped',[])} if e.get('operation_kind') in ('tags','uniformity') else {})},prompt=None,operations=[],action_error=None)
@@ -334,7 +348,7 @@ def observe(process, preserve_visible=False):
                 elif kind=='export': STATE['export']=e['path']
                 elif kind in ('error','stopped'): STATE.update(phase=kind, message=e.get('message',''), prompt=None,local_operation=None,refresh_requested=False)
                 # Keep compact events; raw evidence lives in the TXT/JSON report.
-                if kind not in ('results','results_chunk','results_complete','edited','written','cover_updated','cover_updates','cover_queue_updates','progress','collection_synced','audit_report','release_search_ready','releases_found') or e.get('stage') in ('shazam_transport','fingerprint_failed'):
+                if kind not in ('results','results_chunk','results_complete','edited','written','cover_updated','cover_updates','cover_queue_updates','progress','collection_synced','audit_report','release_search_ready','releases_found','audio_compared') or e.get('stage') in ('shazam_transport','fingerprint_failed'):
                     event={k:v for k,v in e.items() if k not in ('written_paths','marked_paths')} if kind=='cover_done' else e
                     STATE['log']=(STATE['log']+[event])[-40:]
     except Exception as error:
@@ -725,6 +739,9 @@ def result_row(item):
     row['written'] = bool(item.get('_ui_written'))
     row['completion_kind'] = item.get('_ui_completion_kind', 'write')
     row['write_recheck_required'] = bool(item.get('_ui_write_recheck_required'))
+    row['audio_warning'] = any(warning.get('code') in ('SHAZAM_IDENTITY_CONFLICT','SHAZAM_FRAGMENT_CONFLICT',
+        'ACR_FRAGMENT_CONFLICT','ACOUSTID_PASS_CONFLICT','DUPLICATE_AUDIO_IDENTITY')
+        for warning in item.get('track_diagnostics') or [] if isinstance(warning,dict))
     tag_check = item.get('_ui_tag_check')
     if tag_check and tag_check['signature'] == item.get('analysis_file_signature'):
         row['tag_check'] = {'issues':len(tag_check['issues']), 'error':tag_check['error']}
@@ -1021,6 +1038,16 @@ class Handler(BaseHTTPRequestHandler):
                     send({'action':'tag_recheck','indices':ids})
                     STATE.update(phase='review',done=0,total=len(ids),action_error=None,
                                  message='Проверяем теги выделенных треков…')
+                elif action=='audio_compare':
+                    if phase!='ready':raise ValueError('Дождитесь окончания текущей операции.')
+                    ids = list(dict.fromkeys(validate_revision(data)))
+                    if len(ids)<2:raise ValueError('Выберите два или больше треков.')
+                    if PROCESS is None or PROCESS.poll() is not None or STATE.get('worker_synced') is False:
+                        raise ValueError('Рабочий список недоступен. Обновите папку перед сравнением.')
+                    (ROOT/'ui_runtime/audit_stop').unlink(missing_ok=True)
+                    send({'action':'audio_compare','indices':ids})
+                    STATE.update(phase='auditing',done=0,total=len(ids)-1,action_error=None,audit_cancelling=False,
+                                 message='Сравниваем звучание выделенных треков…')
                 elif action=='last':
                     if phase in ('scanning','finishing','stopping','writing','review','prompt','preview','auditing','maintenance'):raise ValueError('Дождитесь окончания действия')
                     restore_library()

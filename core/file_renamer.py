@@ -156,7 +156,7 @@ def refresh_after_rename(data, outcome, drafts, written_store):
         data['_ui_draft']['signature'] = signature
     new_key = path_key(data)
     for store in (drafts, written_store):
-        if store is None: continue
+        if store is None or old_key not in store.items: continue
         try:
             updated = dict(store.items)
             record = copy.deepcopy(updated.pop(old_key, None))

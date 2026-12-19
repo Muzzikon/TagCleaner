@@ -26,38 +26,50 @@ _analysis_lock=threading.RLock()
 _analysis_cache={}
 
 
-def image_info(blob):
-    return dict(_image_analysis(blob)[0])
+def image_info(blob, *, with_pixel_digest=True):
+    return dict(_image_analysis(blob, with_pixel_digest=with_pixel_digest)[0])
 
 
-def _image_analysis(blob):
+def _image_analysis(blob, *, with_pixel_digest=True):
     from PIL import Image
     if not blob or len(blob) > MAX_IMAGE:
         raise ValueError('Обложка должна быть JPEG или PNG размером до 16 МиБ.')
     key=hashlib.sha256(blob).hexdigest()
     with _analysis_lock:
         cached=_analysis_cache.get(key)
-        if cached is not None:return cached
+        if cached is not None and (not with_pixel_digest or cached[1] is not None):
+            return cached
     with warnings.catch_warnings():
         warnings.simplefilter('error', Image.DecompressionBombWarning)
-        with Image.open(io.BytesIO(blob)) as im:
-            if im.format not in ('JPEG', 'PNG') or im.width * im.height > 25000000:
-                raise ValueError('Поддерживаются JPEG/PNG до 25 мегапикселей.')
-            mime = 'image/jpeg' if im.format == 'JPEG' else 'image/png'
-            width, height = im.size
-            im.verify()
+        if cached is None:
+            with Image.open(io.BytesIO(blob)) as im:
+                if im.format not in ('JPEG', 'PNG') or im.width * im.height > 25000000:
+                    raise ValueError('Поддерживаются JPEG/PNG до 25 мегапикселей.')
+                mime = 'image/jpeg' if im.format == 'JPEG' else 'image/png'
+                width, height = im.size
+                im.verify()
         with Image.open(io.BytesIO(blob)) as im:
             im.load()
-            rgba=im.convert('RGBA')
-            fingerprint=hashlib.sha256(str(rgba.size).encode()+rgba.tobytes()).hexdigest()
-            rgba.close()
-            im.thumbnail((180, 180))
-            preview = io.BytesIO()
-            im.convert('RGB').save(preview, 'JPEG', quality=82)
-    info={'mime': mime, 'width': width, 'height': height,
-          'preview':'data:image/jpeg;base64,'+base64.b64encode(preview.getvalue()).decode()}
+            fingerprint = None
+            if with_pixel_digest:
+                with im.convert('RGBA') as rgba:
+                    digest = hashlib.sha256(str(rgba.size).encode())
+                    digest.update(rgba.tobytes())
+                    fingerprint = digest.hexdigest()
+            if cached is None:
+                im.thumbnail((180, 180))
+                preview = io.BytesIO()
+                im.convert('RGB').save(preview, 'JPEG', quality=82)
+                info = {'mime': mime, 'width': width, 'height': height,
+                        'preview':'data:image/jpeg;base64,'+base64.b64encode(preview.getvalue()).decode()}
+            else:
+                info = cached[0]
     with _analysis_lock:
-        if len(_analysis_cache)>=96:_analysis_cache.pop(next(iter(_analysis_cache)))
+        existing = _analysis_cache.get(key)
+        if existing is not None and existing[1] is not None:
+            return existing
+        if key not in _analysis_cache and len(_analysis_cache)>=96:
+            _analysis_cache.pop(next(iter(_analysis_cache)))
         _analysis_cache[key]=(info,fingerprint)
     return info,fingerprint
 
@@ -395,12 +407,57 @@ class CoverSession:
     def state_path(self, data):
         return self.cache / (stable_digest(str(Path(data['path']).resolve()).casefold()) + '.json')
 
-    def save(self, data, state):
-        state['signature'] = file_signature(data['path'])
+    def save(self, data, state, *, expected_signature=None):
+        signature = file_signature(data['path'])
+        if expected_signature is not None and signature != expected_signature:
+            raise ValueError('Файл изменился во время чтения обложки. Обновите папку.')
+        state['signature'] = signature
         atomic_write_json(self.state_path(data), {key: value for key, value in state.items() if key != 'queued'})
         data['_ui_cover'] = state
         self.remember(data,state)
         return state
+
+    def retarget_after_rename(self, data, original_signature, *, verified):
+        """Move the queued image and history to the audio file's new path."""
+        signature = data.get('analysis_file_signature')
+        if not signature or file_signature(data['path']) != signature:
+            raise ValueError('Файл изменился после переименования. Обновите папку.')
+        old_key, new_key = original_signature['path'], signature['path']
+        entry = self.queue.get(old_key)
+        history = self.history.get(old_key)
+        if entry is not None or (history is not None and old_key != new_key):
+            if entry is not None and verified and entry.get('signature') == original_signature:
+                entry = {**entry, 'signature': signature}
+            # Update the SQLite row in place: the original queued BLOB stays
+            # in the database, independent of the thumbnail and image cache.
+            with closing(sqlite3.connect(self.history_path)) as db, db:
+                if entry is not None:
+                    updated = db.execute('UPDATE OR REPLACE cover_queue SET path=?,payload=? WHERE path=?',
+                                         (new_key, json.dumps(entry, ensure_ascii=False), old_key))
+                    if updated.rowcount != 1:
+                        raise ValueError('Запись обложки в очереди не найдена.')
+                if history is not None and old_key != new_key:
+                    updated = db.execute('UPDATE OR REPLACE cover_history SET path=? WHERE path=?', (new_key, old_key))
+                    if updated.rowcount != 1:
+                        raise ValueError('Запись истории обложки не найдена.')
+            if entry is not None:
+                has_image = old_key in self.queued_image_paths
+                self.queue.pop(old_key, None)
+                self.queue[new_key] = entry
+                self.queued_image_paths.discard(old_key)
+                self.queued_image_paths.discard(new_key)
+                if has_image:
+                    self.queued_image_paths.add(new_key)
+            if history is not None and old_key != new_key:
+                self.history.pop(old_key, None)
+                self.history[new_key] = history
+        state = data.get('_ui_cover') or {}
+        if verified and state.get('signature') == original_signature:
+            state = {**state, 'signature': signature}
+            self.save(data, state, expected_signature=signature)
+            self.show_queued(data, state)
+        else:
+            self.attach(data)
 
     def restore_view(self, data, state, *, keep_choice=None):
         from core.cover_search import format_cover_warnings, retry_providers
@@ -432,7 +489,7 @@ class CoverSession:
         self.remember(data,state)
         return state
 
-    def attach(self, data, *, keep_choice=None):
+    def attach(self, data, *, keep_choice=None, raw_audio=None):
         import json
         try:
             signature = file_signature(data['path'])
@@ -445,7 +502,8 @@ class CoverSession:
                 state = None
             if state and state.get('signature') == signature:
                 return self.restore_view(data,state,keep_choice=keep_choice)
-            existing = pictures(File(data['path']))
+            audio = raw_audio if raw_audio is not None and data.get('analysis_file_signature') == signature else File(data['path'])
+            existing = pictures(audio)
             previous=state or {}
             state = {'status': 'ready' if existing else 'pending', 'candidates': []}
             history=self.history.get(os.path.normcase(str(Path(data['path']).resolve()))) or {}
@@ -457,9 +515,9 @@ class CoverSession:
                 if previous.get('written_image_id')==image_id:
                     for key in ('changed','changed_at','change_kind','written_image_id','backup','source','release','manual_decision','confirmed_embedded'):
                         if key in previous:state[key]=previous[key]
-                try: state.update(image_info(existing[0]))
+                try: state.update(image_info(existing[0], with_pixel_digest=False))
                 except Exception: state['message'] = 'В файле есть обложка; предпросмотр недоступен.'
-            self.save(data, state)
+            self.save(data, state, expected_signature=signature)
             self.show_queued(data, state)
             return state
         except Exception as error:

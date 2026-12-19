@@ -37,7 +37,7 @@ class LibraryCache:
                 db.executemany('INSERT INTO tracks(path,data) VALUES (?,?) ON CONFLICT(path) '
                                'DO UPDATE SET data=excluded.data WHERE tracks.data!=excluded.data', rows)
 
-    def load(self, files, progress=None):
+    def load(self, files, progress=None, *, cover_session=None):
         from core.scanner import scan_file
         from ui.editor import FIELDS
         results, fresh = [], []
@@ -58,7 +58,10 @@ class LibraryCache:
                         previous=data if isinstance(data,dict) else {}
                         old_cover=previous.get('_ui_cover') or {}
                         old_signature=previous.get('analysis_file_signature') or {}
-                        data = scan_file(path)
+                        if cover_session is None:
+                            data = scan_file(path)
+                        else:
+                            data, audio = scan_file(path, return_audio=True)
                         # Removing the generated cache also removes revision
                         # markers. Carry proven artwork history across that
                         # event only when the actual file stat is unchanged.
@@ -70,6 +73,8 @@ class LibraryCache:
                             f:{'current':str(data.get(f) or ''), 'proposed':str(data.get(f) or ''),
                                'status':'KEEP', 'reason':'Локальные теги. Распознавание ещё не запускалось.'}
                             for f in FIELDS}}
+                        if cover_session is not None:
+                            cover_session.attach(data, raw_audio=audio)
                         fresh.append(data)
                     # JSON decoding/scan_file already owns this record; copying
                     # hundreds of MB of provider evidence serves no isolation.

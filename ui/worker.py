@@ -82,7 +82,7 @@ builtins.input = ask
 
 def main():
     global library_cache
-    emit('started', pid=os.getpid(), ui_api_version=60)
+    emit('started', pid=os.getpid(), ui_api_version=61)
     request = json.loads(sys.stdin.readline())
     from core.library_cache import LibraryCache
     library_cache = LibraryCache(ROOT/'ui_runtime/library.sqlite3')
@@ -153,6 +153,8 @@ def main():
     def capture(data, *args, **kwargs):
         by_path = {d['path']:d for d in [*retained, *manually_completed, *data]}
         results[:] = [by_path[str(p)] for p in files if str(p) in by_path]
+        from core.audio_compare import flag_duplicate_identities
+        flag_duplicate_identities(results)
         emit('progress', stage='export_started', file='')
         path = export(results, *args, **kwargs)
         emit('export', path=str(path))
@@ -171,7 +173,7 @@ def main():
         if request['mode'] == 'browse':
             def local_progress(done,total,path):
                 emit('progress',stage='library_loaded',file=path,details={'done':done,'total':total})
-            try:results[:]=library_cache.load(files,local_progress)
+            try:results[:]=library_cache.load(files,local_progress,cover_session=covers)
             except Exception as error:
                 emit('warning',message='Локальный кеш недоступен; читаем только теги файлов: '+str(error))
                 from core.uniformity import read_collection
@@ -199,6 +201,8 @@ def main():
         try: hydrate_remixer(data)
         except Exception as error:
             data['_ui_draft_warning'] = 'Не удалось прочитать поле ремиксера: '+str(error)
+    from core.audio_compare import flag_duplicate_identities
+    flag_duplicate_identities(results)
     from ui.editor import DraftStore, build_draft, preview_operations, draft_operations, refresh_after_write, WrittenStore, draft_matches_current, mark_completed
     drafts = None
     try:
@@ -238,6 +242,11 @@ def main():
     pending_kind = 'tags'
     searches = {}
     search_lock = threading.Lock()
+
+    def update_audio_warnings(updates):
+        changed = flag_duplicate_identities(results)
+        already_updated = {update['index'] for update in updates}
+        updates.extend({'index':index, 'item':results[index]} for index in changed if index not in already_updated)
 
     def find_releases(command, snapshot):
         request_id = command['request_id']
@@ -530,6 +539,16 @@ def main():
                 emit('tag_rechecked', updates=[{'index':i, 'check':c} for i,c in zip(indices,checks)],
                      count=len(checks), flagged=sum(bool(c['issues']) and not c['error'] for c in checks),
                      errors=sum(c['error'] for c in checks))
+            elif action == 'audio_compare':
+                from core.audio_compare import compare_selected
+                indices = list(dict.fromkeys(command['indices']))
+                chosen = [results[i] for i in indices]
+                def compare_progress(done, total, path):
+                    emit('progress', stage='audio_compare', file=Path(path).name,
+                         details={'done': done, 'total': total})
+                comparisons = compare_selected(chosen, compare_progress, audit_cancel)
+                emit('audio_compared', reference=chosen[0]['file'], results=comparisons,
+                     total=len(chosen) - 1, cancelled=audit_cancel())
             elif action == 'audit':
                 try:
                     updated=uniformity.run(command['files'],results,command.get('rules'),audit_progress,audit_cancel,drafts,written_store)
@@ -666,6 +685,11 @@ def main():
                                         analysis_file_signature=None, _ui_write_recheck_required=True,
                                         _ui_draft_warning='Путь обновлён; перепроверьте трек после ошибки сохранения состояния.')
                             warnings = ['Состояние трека: '+str(error)]
+                        try:
+                            covers.retarget_after_rename(data, operation['expected_file_signature'],
+                                                        verified=result.get('verified') is True)
+                        except Exception as error:
+                            warnings.append('Очередь и история обложки: '+str(error))
                         updates.append({'index':index,'item':data})
                         # Persist the selection per file so a later failure never
                         # leaves successful earlier renames pointing at old paths.
@@ -690,6 +714,7 @@ def main():
                         for result in outcome:
                             if result.get('renamed'):uniformity.cache.pop(result['old_path'],None)
                         uniformity.recompute(results,changed_paths=[u['item']['path'] for u in updates]);emit('audit_report',**uniformity.event(results))
+                    update_audio_warnings(updates)
                     emit('written', results=outcome, backup=str(backup), updates=updates, operation_kind='rename')
                     continue
                 journal = RunJournal(ROOT/'reports', stream)
@@ -728,6 +753,7 @@ def main():
                         uniformity.accept_confirmations(u['item']['path'] for u in updates
                             if u['item']['path'] in manual_paths and not u['item'].get('_ui_write_recheck_required'))
                         uniformity.recompute(results,changed_paths=[u['item']['path'] for u in updates]);emit('audit_report',**uniformity.event(results))
+                    update_audio_warnings(updates)
                     emit('written', results=outcome, backup=str(backup), updates=updates,operation_kind='uniformity' if pending_kind=='uniformity' else 'tags')
                 finally:
                     journal.close('ui_write_finished')

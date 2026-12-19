@@ -2182,6 +2182,21 @@ def _resolve_shazam_result(file, data):
                 'errors': [str(error)], 'verification_incomplete': True}
 
 
+def _fresh_shazam_requested(file):
+    from core.run_state import shazam_refresh_generation
+    return bool(shazam_refresh_generation(file, preferences))
+
+
+def _prefetch_shazam(file, data, pipeline):
+    result = load_stage_result(file, preferences, 'shazam')
+    if result is None:
+        result = (pipeline.submit_shazam(_resolve_shazam_result, file, data).result()
+                  if shazam_available() else _resolve_shazam_result(file, data))
+        save_stage_result(file, preferences, 'shazam', result)
+    _journal_shazam(file, result)
+    return result
+
+
 def _journal_shazam(file, result):
     _journal_stage(file, 'shazam_done', status=result.get('status'),
                    agreement_count=result.get('agreement_count'), errors=result.get('errors') or [],
@@ -2571,7 +2586,7 @@ def run_secondary_identity_pipeline(
     )
 
     shazam_result = prefetched.get('shazam')
-    if shazam_result is not None or fusion.get('status') != 'SAFE':
+    if shazam_result is not None or fusion.get('status') != 'SAFE' or _fresh_shazam_requested(file):
         shazam_result = try_shazam_fallback(file, data, prefetched_result=shazam_result)
         fusion = fuse_identity(acoustid_match=acoustid_match, acoustid_safety=acoustid_safety,
                                source_result=source_result, catalog_result=catalog_result,
@@ -4493,12 +4508,11 @@ def _prefetch_secondary_evidence(
     )
 
     shazam_result = load_stage_result(file, preferences, 'shazam')
-    if shazam_result is None and fusion.get('status') != 'SAFE':
-        shazam_result = (pipeline.submit_shazam(_resolve_shazam_result, file, data).result()
-                         if shazam_available() else _resolve_shazam_result(file, data))
-        save_stage_result(file, preferences, 'shazam', shazam_result)
-    if shazam_result is not None:
+    if shazam_result is None and (fusion.get('status') != 'SAFE' or _fresh_shazam_requested(file)):
+        shazam_result = _prefetch_shazam(file, data, pipeline)
+    elif shazam_result is not None:
         _journal_shazam(file, shazam_result)
+    if shazam_result is not None:
         fusion = fuse_identity(acoustid_match=acoustid_match, acoustid_safety=acoustid_safety,
                                source_result=source_result, catalog_result=catalog_result,
                                acr_result=acr_result, acr_mb_result=acr_mb_result, shazam_result=shazam_result)
@@ -4555,6 +4569,7 @@ def _prefetch_file_network(file, data, fingerprint_future, pipeline):
     acoustid_safety = None
     mb_prefetch = {}
     secondary = None
+    shazam_recheck = None
 
     if (
         recognition_status == "FOUND"
@@ -4581,6 +4596,10 @@ def _prefetch_file_network(file, data, fingerprint_future, pipeline):
                 acoustid_match=acoustid_match,
                 acoustid_safety=acoustid_safety,
             )
+        elif _fresh_shazam_requested(file):
+            # The explicit new-Shazam mode must verify even a previously
+            # convincing AcoustID match (catalog entries may be mislabeled).
+            shazam_recheck = _prefetch_shazam(file, data, pipeline)
     else:
         secondary = _prefetch_secondary_evidence(
             file,
@@ -4593,6 +4612,7 @@ def _prefetch_file_network(file, data, fingerprint_future, pipeline):
         "fingerprint_data": fingerprint_data,
         "recognition": recognition,
         "secondary": secondary,
+        "shazam_recheck": shazam_recheck,
         "mb_prefetch": mb_prefetch,
         "prefetch_seconds": time.monotonic() - started,
     }
@@ -4902,6 +4922,13 @@ def main():
                     acoustid_safety=acoustid_safety,
                     prefetched=secondary_prefetched,
                 )
+            elif _fresh_shazam_requested(file):
+                result = prefetched.get('shazam_recheck') or load_stage_result(file, preferences, 'shazam')
+                if result is None:
+                    result = try_shazam_fallback(file, data)
+                    save_stage_result(file, preferences, 'shazam', result)
+                else:
+                    try_shazam_fallback(file, data, prefetched_result=result)
 
         elif recognition_status == "NOT_FOUND":
             data["change_plan"] = build_local_cleanup_plan(data)
@@ -5042,6 +5069,8 @@ def main():
     # ИТОГОВЫЕ ТАБЛИЦЫ
     # --------------------------------------------------------
 
+    from core.audio_compare import flag_duplicate_identities
+    flag_duplicate_identities(results)
     print_library_table(results)
     print_audit_details(results)
     print_extra_tag_audit(results)

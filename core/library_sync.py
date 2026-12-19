@@ -29,7 +29,8 @@ def discover_audio(roots):
             for name in files:
                 path = Path(parent)/name
                 if path.suffix.casefold() in AUDIO_EXTENSIONS and not path.is_symlink():
-                    found[path_key(path)] = str(path.resolve())
+                    resolved = str(path.resolve())
+                    found[os.path.normcase(resolved)] = resolved
     return sorted(found.values(), key=str.casefold)
 
 

@@ -1,7 +1,9 @@
-from importlib.resources import path
 from pathlib import Path
 from mutagen import File
-from core.extra_tags import read_remixer
+from mutagen.easyid3 import EasyID3
+from mutagen.easymp4 import EasyMP4Tags
+from mutagen.id3 import ID3FileType
+from mutagen.mp4 import MP4
 from core.tag_access import read_value
 from core.cache_utils import file_signature
 from core.tag_policy import (
@@ -190,7 +192,26 @@ def first(tags, *names):
     return None
 
 
-def scan_file(file_path, *, raw_audio=None):
+def _scan_value(audio, field, getters):
+    # Mutagen's easy getters work on the already parsed raw tags. Their date,
+    # genre, number and freeform mappings remain identical to easy=True.
+    if getters is None:
+        return read_value(audio, field)
+    getter = getters.get(field)
+    if getter is None or audio.tags is None:
+        return ''
+    try:
+        values = getter(audio.tags, field)
+    except KeyError:
+        return ''
+    if isinstance(values, str):
+        values = [values]
+    if field == 'remixer':
+        return '; '.join(str(value) for value in values if str(value))
+    return str(values[0]) if values else ''
+
+
+def scan_file(file_path, *, raw_audio=None, return_audio=False):
     path = Path(file_path)
 
     if not path.exists():
@@ -200,14 +221,23 @@ def scan_file(file_path, *, raw_audio=None):
         raise ValueError(f"Ожидался файл: {path}")
 
     before = file_signature(path)
-    audio = File(path, easy=True)
+    audio = raw_audio if raw_audio is not None else File(path, easy=False)
 
     if audio is None:
         raise ValueError("Формат файла не поддерживается")
 
-    tags = audio.tags or {}
-
-    raw_tags = extract_raw_tags(path, raw_audio=raw_audio)
+    getters = None
+    if isinstance(audio, ID3FileType):
+        getters = EasyID3.Get
+    elif isinstance(audio, MP4):
+        getters = EasyMP4Tags.Get
+    raw_tags = extract_raw_tags(path, raw_audio=audio)
+    date = _scan_value(audio, "date", getters)
+    if not date:
+        if getters is None:
+            date = first(audio.tags or {}, "year")
+        else:
+            date = _scan_value(audio, "year", getters) or None
 
     tag_findings = analyze_raw_tags(
         raw_tags
@@ -218,15 +248,15 @@ def scan_file(file_path, *, raw_audio=None):
         "file": path.name,
         "extension": path.suffix.lower(),
 
-        "artist": read_value(audio, "artist"),
-        "title": read_value(audio, "title"),
-        "album": read_value(audio, "album"),
-        "albumartist": read_value(audio, "albumartist"),
-        "date": read_value(audio, "date") or first(tags, "year"),
-        "tracknumber": read_value(audio, "tracknumber"),
-        "discnumber": read_value(audio, "discnumber"),
-        "genre": read_value(audio, "genre"),
-        "remixer": read_remixer(audio),
+        "artist": _scan_value(audio, "artist", getters),
+        "title": _scan_value(audio, "title", getters),
+        "album": _scan_value(audio, "album", getters),
+        "albumartist": _scan_value(audio, "albumartist", getters),
+        "date": date,
+        "tracknumber": _scan_value(audio, "tracknumber", getters),
+        "discnumber": _scan_value(audio, "discnumber", getters),
+        "genre": _scan_value(audio, "genre", getters),
+        "remixer": _scan_value(audio, "remixer", getters),
 
         "raw_tags": raw_tags,
         "tag_findings": tag_findings,
@@ -248,7 +278,7 @@ def scan_file(file_path, *, raw_audio=None):
     if file_signature(path) != before:
         raise RuntimeError('Файл изменился во время чтения тегов; анализ нужно повторить.')
     info['analysis_file_signature'] = before
-    return info
+    return (info, audio) if return_audio else info
 
 
 def find_audio_files(input_path):
@@ -266,7 +296,7 @@ def find_audio_files(input_path):
     files = []
 
     for file in path.rglob("*"):
-        if file.is_file() and file.suffix.lower() in AUDIO_EXTENSIONS and '.tagcleaner-trash' not in [p.casefold() for p in file.parts]:
+        if file.suffix.lower() in AUDIO_EXTENSIONS and '.tagcleaner-trash' not in [p.casefold() for p in file.parts] and file.is_file():
             files.append(file)
 
     return sorted(files)

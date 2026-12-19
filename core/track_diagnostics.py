@@ -213,6 +213,18 @@ def add_track_diagnostics(data):
         diagnostics.append({'code': 'SHAZAM_FRAGMENT_CONFLICT', 'severity': 'WARNING', 'source': 'Shazam',
                             'alternatives': shazam_result.get('identity_alternatives') or [],
                             'message': 'Фрагменты Shazam дали разные треки/версии; все варианты требуют проверки.'})
+    if shazam.get('artist') and shazam.get('title'):
+        saved = {'artist': data.get('artist'), 'title': data.get('title')}
+        proposed = proposed_identity(data)
+        conflicts = [label for label, identity in (('сохранёнными тегами', saved), ('предложением тегов', proposed))
+                     if identity.get('title') and not identities_match(identity, shazam)]
+        if conflicts or (shazam_result.get('match') or {}).get('version_conflict'):
+            diagnostics.append({'code': 'SHAZAM_IDENTITY_CONFLICT', 'severity': 'WARNING', 'source': 'Shazam',
+                                'candidate': {'artist': shazam['artist'], 'title': shazam['title']},
+                                'agreement_count': shazam_result.get('agreement_count', 0),
+                                'message': f"По звучанию Shazam предложил «{shazam['artist']} — {shazam['title']}». "
+                                           f"Ответ расходится с {' и '.join(conflicts) or 'локальной версией'}; "
+                                           'проверьте саму запись перед подтверждением.'})
     if shazam_result.get('verification_incomplete'):
         diagnostics.append({'code': 'SHAZAM_VERIFICATION_INCOMPLETE', 'severity': 'WARNING', 'source': 'Shazam',
                             'message': 'Проверка фрагментов Shazam не завершена; найденные кандидаты сохранены для повторной проверки.'})
@@ -227,9 +239,9 @@ def add_track_diagnostics(data):
     codes = {'DURATION_MISMATCH', 'IDENTITY_AMBIGUOUS', 'IDENTITY_EVIDENCE_CONFLICT',
              'ACR_FRAGMENT_CONFLICT', 'ACR_VERIFICATION_INCOMPLETE', 'AUDIO_DECODE_PARTIAL', 'AUDIO_DECODE_UNVERIFIED',
              'ACOUSTID_PASS_CONFLICT', 'ACOUSTID_VERIFICATION_INCOMPLETE', 'AUDIO_FINGERPRINT_FRAGMENT_ONLY',
-             'SHAZAM_FRAGMENT_CONFLICT', 'SHAZAM_VERIFICATION_INCOMPLETE', 'AUDIO_TIMING_UNVERIFIED', 'AUDIO_ALL_QUIET',
+             'SHAZAM_FRAGMENT_CONFLICT', 'SHAZAM_IDENTITY_CONFLICT', 'SHAZAM_VERIFICATION_INCOMPLETE', 'AUDIO_TIMING_UNVERIFIED', 'AUDIO_ALL_QUIET',
              'SEARCH_VERIFICATION_INCOMPLETE', 'AUDIO_FRAGMENT_DECODE_INCOMPLETE', 'LOCAL_IDENTITY_CONFLICT',
-             'FEATURE_CREDIT_AMBIGUOUS'}
+             'FEATURE_CREDIT_AMBIGUOUS', 'DUPLICATE_AUDIO_IDENTITY'}
     issues = data.setdefault('issues', [])
     issues[:] = [item for item in issues if item.get('code') not in codes]
     for item in diagnostics:
@@ -255,10 +267,10 @@ def apply_identity_write_guard(data):
             reasons.append(f"{item['source']}: длительность отличается на {item['delta_seconds']:+.2f} с; версия или границы аудио требуют проверки.")
         elif item.get('code') in {'ACR_FRAGMENT_CONFLICT', 'ACR_VERIFICATION_INCOMPLETE', 'AUDIO_DECODE_PARTIAL', 'AUDIO_DECODE_UNVERIFIED',
                                   'ACOUSTID_PASS_CONFLICT', 'ACOUSTID_VERIFICATION_INCOMPLETE', 'AUDIO_FINGERPRINT_FRAGMENT_ONLY',
-                                  'SHAZAM_FRAGMENT_CONFLICT', 'SHAZAM_VERIFICATION_INCOMPLETE', 'IDENTITY_EVIDENCE_CONFLICT',
+                                  'SHAZAM_FRAGMENT_CONFLICT', 'SHAZAM_IDENTITY_CONFLICT', 'SHAZAM_VERIFICATION_INCOMPLETE', 'IDENTITY_EVIDENCE_CONFLICT',
                                   'AUDIO_TIMING_UNVERIFIED', 'AUDIO_ALL_QUIET', 'SEARCH_VERIFICATION_INCOMPLETE',
                                   'AUDIO_FRAGMENT_DECODE_INCOMPLETE', 'LOCAL_IDENTITY_CONFLICT', 'IDENTITY_AMBIGUOUS',
-                                  'FEATURE_CREDIT_AMBIGUOUS'}:
+                                  'FEATURE_CREDIT_AMBIGUOUS', 'DUPLICATE_AUDIO_IDENTITY'}:
             reasons.append(item['message'])
     reasons = list(dict.fromkeys(reasons))
     if not reasons:

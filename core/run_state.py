@@ -19,7 +19,7 @@ DB_PATH = ROOT_DIR / "cache" / "run_state.sqlite3"
 # Schema 2 supports semantic decision keys. V13 changes role/version decisions,
 # so final V11/V12 plans must be rebuilt while raw provider caches remain usable.
 SCHEMA_VERSION = 2
-DECISION_COMPAT_VERSION = "artist-identity-v26-verified-name-recheck"
+DECISION_COMPAT_VERSION = "artist-identity-v27-audio-recheck-conflicts"
 # Atomic artist parsing changed. Reevaluate stages
 # from raw responses; raw fingerprint/provider caches remain untouched.
 STAGE_COMPAT_VERSION = "artist-identity-v13.24"
