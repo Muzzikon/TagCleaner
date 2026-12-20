@@ -1023,7 +1023,10 @@ public final class MainActivity extends Activity {
             AudioRecognition.Comparison result = comparison.result();
             if (result == null) add(card, label(comparison.error(), 13, R.color.error, false), 0, 0, 0);
             else {
-                add(card, label(result.consistent() ? "Звучание совпадает в двух фрагментах" : "Совпадение записи не подтверждено",
+                String verdict = result.consistent() ? "Совпали все проверенные фрагменты"
+                        : result.windows().size() == 3 ? "Совпадение в середине трека не подтверждено"
+                        : "Совпадение записи не подтверждено";
+                add(card, label(verdict,
                         14, result.consistent() ? R.color.accent : R.color.muted, true), 0, 5, 0);
                 StringBuilder evidence = new StringBuilder("Сходство отпечатков");
                 for (SoundFingerprint.Overlap overlap : result.windows()) evidence.append(" · ").append(Math.round(overlap.similarity() * 100)).append("%");
@@ -1226,6 +1229,11 @@ public final class MainActivity extends Activity {
     private void showReleasePreview(ReleaseCatalog.Choice choice) {
         var content = column();
         add(content, label(choice.edition().provider().label, 13, R.color.accent, true), 0, 8, 0);
+        String album = choice.tags().get("album");
+        if (album != null && !album.equals(choice.edition().name())
+                && album.equals(state.preferredAlbum(new org.json.JSONObject(choice.tags())))) {
+            add(content, label("Название альбома из ваших правок", 13, R.color.accent, false), 0, 8, 0);
+        }
         String warning = editionWarning(choice.edition());
         if (!warning.isEmpty()) add(content, label(warning, 13, R.color.accent, false), 0, 8, 0);
         var fields = column();
@@ -1284,6 +1292,9 @@ public final class MainActivity extends Activity {
             row.addView(info, infoSize);
             add(info, label(edition.name(), 16, R.color.text, true), 0, 3, 0);
             add(info, label(coverDimensions(candidate.width(), candidate.height()), 14, R.color.text, true), 0, 6, 0);
+            if (candidate.lowDetail()) {
+                add(info, label("Мало деталей · проверьте в предпросмотре", 13, R.color.accent, false), 0, 5, 0);
+            }
             add(info, label(candidate.source(), 12, R.color.accent, true), 0, 4, 0);
             String metadata = editionMetadata(edition);
             if (!metadata.isEmpty()) add(info, label(metadata, 13, R.color.muted, false), 0, 5, 0);

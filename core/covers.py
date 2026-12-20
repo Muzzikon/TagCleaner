@@ -26,6 +26,26 @@ _analysis_lock=threading.RLock()
 _analysis_cache={}
 
 
+def low_detail(info):
+    """One-split classifier fitted on original and enlarged cover previews."""
+    from PIL import Image
+    if min(info['width'], info['height']) < 250:
+        return None
+    preview = base64.b64decode(info['preview'].split(',', 1)[1])
+    with Image.open(io.BytesIO(preview)) as image:
+        pixels = image.convert('L').resize((112, 112), Image.Resampling.BILINEAR).tobytes()
+    # Contrast-normalized second differences. Flat art is inconclusive.
+    contrast = curvature = 0
+    for start in range(0, len(pixels), 112):
+        line = pixels[start:start + 112]
+        deltas = [b - a for a, b in zip(line, line[1:])]
+        contrast += sum(map(abs, deltas))
+        curvature += sum(abs(b - a) for a, b in zip(deltas, deltas[1:]))
+    if contrast < 112 * 111:
+        return None
+    return curvature * 111 <= 1.06685 * contrast * 110
+
+
 def image_info(blob, *, with_pixel_digest=True):
     return dict(_image_analysis(blob, with_pixel_digest=with_pixel_digest)[0])
 
@@ -538,7 +558,7 @@ class CoverSession:
             else:
                 _write_cached_image(path, blob)
                 self._new_image_bytes += len(blob)
-        return {**facts, **info, 'id': key}
+        return {**facts, **info, 'id': key, 'low_detail': low_detail(info)}
 
     def restore_originals(self, data, downloads, verified, cancelled):
         """Refresh saved choices from their original URLs before searching again."""
@@ -587,7 +607,8 @@ class CoverSession:
             except (ValueError, OSError):
                 continue
             if actual != key:
-                replacements[request] = {**image_info(blob), 'id': actual}
+                info = image_info(blob)
+                replacements[request] = {**info, 'id': actual, 'low_detail': low_detail(info)}
             usable.add(actual)
             verified.add(actual)
             restored += 1

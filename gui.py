@@ -22,7 +22,7 @@ PYTHON = str(ROOT / '.venv-audio' / 'Scripts' / 'python.exe') if getattr(sys, 'f
 os.chdir(ROOT)
 TOKEN = secrets.token_urlsafe(32)
 UI_API_VERSION = 62
-UI_BUILD = '2026.12.20-desktop-album-review'
+UI_BUILD = '2026.12.20-desktop-ranking'
 STATE = {'phase':'idle', 'message':'Выберите папку с музыкой', 'done':0, 'total':0,
          'files':[], 'results':[], 'roots':[], 'undo_delete':'', 'prompt':None, 'operations':[], 'log':[],
          'ui_api_version':UI_API_VERSION, 'ui_build':UI_BUILD}
@@ -919,6 +919,12 @@ class Handler(BaseHTTPRequestHandler):
                     if data.get('path')!=STATE['results'][index]['path']:raise ValueError('Трек перемещён; откройте редактор заново.')
                     item=copy.deepcopy(STATE['results'][index])
                     audit_rules=copy.deepcopy((STATE.get('audit_report') or {}).get('rules'))
+                    history = ()
+                    if self.path == '/editor_release':
+                        history = [row for row in STATE['results'] if row.get('_ui_name_approval')]
+                if self.path == '/editor_release' and audit_rules is None:
+                    from ui.uniformity import UniformitySession
+                    audit_rules = UniformitySession(ROOT).rules
                 if self.path in ('/editor_diagnostics','/editor_release'):
                     context=None;release_index=data.get('release_index')
                     if release_index is not None:
@@ -929,7 +935,7 @@ class Handler(BaseHTTPRequestHandler):
                         item,data.get('values'),context,audit_rules,data.get('field'),data.get('use_local_identity',False),
                         apply_release=self.path=='/editor_release',use_filename_identity=data.get('use_filename_identity',False),
                         copy_release_fields=data.get('copy_release_fields',False),
-                        copy_release_track=data.get('copy_release_track',False)))
+                        copy_release_track=data.get('copy_release_track',False),history=history))
                     return
                 self.respond(diagnostic_proposal(item,data.get('field'),data.get('values')));return
             if self.path == '/albumartist_style':

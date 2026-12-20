@@ -37,7 +37,25 @@ final class AudioRecognition {
 
     AudioRecognition(Context context) { this.context = context.getApplicationContext(); }
 
-    Comparison compare(Uri first, Uri second, BooleanSupplier cancelled) throws IOException {
+    // A batch always uses the same reference. Limit retention for mixed durations.
+    static final class ReferenceWindows {
+        private record Window(long start, int length) {}
+        private final LinkedHashMap<Window, SoundFingerprint.Signature> cache = new LinkedHashMap<>();
+
+        SoundFingerprint.Signature get(Context context, Uri uri, long start, int length,
+                                       BooleanSupplier cancelled) throws IOException {
+            Window key = new Window(start, length);
+            var signature = cache.get(key);
+            if (signature == null) {
+                signature = SoundFingerprint.create(AudioSamples.read(context, uri, start, length, cancelled));
+                if (cache.size() >= 12) cache.remove(cache.keySet().iterator().next());
+                cache.put(key, signature);
+            }
+            return signature;
+        }
+    }
+
+    Comparison compare(Uri first, Uri second, ReferenceWindows reference, BooleanSupplier cancelled) throws IOException {
         long duration = Math.min(AudioSamples.durationMillis(context, first), AudioSamples.durationMillis(context, second));
         if (duration < 6000) throw new IOException("Для сравнения нужно хотя бы 6 секунд аудио.");
         int window = (int) Math.min(WINDOW_MS, duration);
@@ -46,7 +64,7 @@ final class AudioRecognition {
         var overlaps = new ArrayList<SoundFingerprint.Overlap>();
         for (long start : starts) {
             if (cancelled.getAsBoolean()) throw new InterruptedIOException("Сравнение остановлено.");
-            var a = SoundFingerprint.create(AudioSamples.read(context, first, start, window, cancelled));
+            var a = reference.get(context, first, start, window, cancelled);
             var b = SoundFingerprint.create(AudioSamples.read(context, second, start, window, cancelled));
             overlaps.add(SoundFingerprint.compare(a, b));
         }
@@ -59,6 +77,15 @@ final class AudioRecognition {
             // Strong independent matches tolerate this drift; weaker matches must agree on the offset.
             boolean strong = overlaps.stream().allMatch(overlap -> overlap.similarity() >= 0.65);
             consistent = strong || Math.abs(overlaps.get(0).offset() - overlaps.get(1).offset()) <= 6;
+        }
+        if (consistent && duration >= 3L * window) {
+            if (cancelled.getAsBoolean()) throw new InterruptedIOException("Сравнение остановлено.");
+            long middle = (duration - window) / 2;
+            var a = reference.get(context, first, middle, window, cancelled);
+            var b = SoundFingerprint.create(AudioSamples.read(context, second, middle, window, cancelled));
+            var center = SoundFingerprint.compare(a, b);
+            overlaps.add(1, center);
+            consistent = center.similarity() >= 0.45 && center.matches() >= 50;
         }
         return new Comparison(overlaps, consistent);
     }

@@ -27,6 +27,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
@@ -53,12 +57,16 @@ final class ReleaseCatalog {
         Provider(String label) { this.label = label; }
     }
 
-    record Query(String artist, String title, String edition, String preferredAlbum, long duration) {}
+    record Query(String artist, String title, String edition, String preferredAlbum, long duration, int position) {
+        Query(String artist, String title, String edition, String preferredAlbum, long duration) {
+            this(artist, title, edition, preferredAlbum, duration, 0);
+        }
+    }
     record Edition(Provider provider, String id, String trackId, String name, String date, String country, String format,
-                   String trackTitle, String artist, long length, String group, boolean official) {}
+                   String trackTitle, String artist, long length, String group, boolean official, int position) {}
     record Choice(Edition edition, Map<String, String> tags, String barcode) {}
     record Cover(Edition edition, boolean group, String address, File cachedImage,
-                 Bitmap preview, int width, int height) {
+                 Bitmap preview, int width, int height, boolean lowDetail) {
         String source() {
             if (edition.provider() != Provider.BRAINZ) return edition.provider().label;
             return group ? "Cover Art Archive · группа релизов" : "Cover Art Archive";
@@ -68,15 +76,15 @@ final class ReleaseCatalog {
     private record CoverLinks(Edition edition, String[] addresses) {}
 
     private final File cache;
-    private volatile HttpURLConnection active;
+    private static final java.util.concurrent.ExecutorService LOOKUPS = Executors.newFixedThreadPool(3);
+    private final Set<HttpURLConnection> active = ConcurrentHashMap.newKeySet();
     private volatile boolean stopped;
 
     boolean stopped() { return stopped; }
 
     void stop() {
         stopped = true;
-        HttpURLConnection connection = active;
-        if (connection != null) new Thread(connection::disconnect, "Catalog disconnect").start();
+        new Thread(() -> active.forEach(HttpURLConnection::disconnect), "Catalog disconnect").start();
     }
 
     ReleaseCatalog newSearch() {
@@ -90,19 +98,30 @@ final class ReleaseCatalog {
     Result<Edition> releases(Query query, BooleanSupplier cancelled) {
         var matches = new ArrayList<Edition>();
         var failures = new ArrayList<String>();
+        var tasks = new LinkedHashMap<Provider, Future<List<Edition>>>();
         for (Provider provider : Provider.values()) {
-            if (cancelled.getAsBoolean()) break;
-            try {
-                List<Edition> found = switch (provider) {
+            tasks.put(provider, LOOKUPS.submit(() -> {
+                if (cancelled.getAsBoolean()) return Collections.emptyList();
+                return switch (provider) {
                     case BRAINZ -> brainz(query, cancelled);
                     case APPLE -> apple(query, cancelled);
                     case DEEZER -> deezerTracks(query, cancelled).stream().map(CoverLinks::edition)
                             .collect(java.util.stream.Collectors.toList());
                 };
+            }));
+        }
+        // Merge in catalogue order so ties never depend on network timing.
+        for (var entry : tasks.entrySet()) {
+            if (cancelled.getAsBoolean()) break;
+            try {
+                List<Edition> found = entry.getValue().get();
                 matches.addAll(found.subList(0, Math.min(14, found.size())));
-            } catch (Exception error) {
-                Log.w("TagCleaner", "Release search failed for " + provider.label, error);
-                failures.add(provider.label);
+            } catch (ExecutionException error) {
+                failures.add(entry.getKey().label);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                stop();
+                break;
             }
         }
         matches.sort(priority(query));
@@ -137,7 +156,7 @@ final class ReleaseCatalog {
                 JSONObject first = media == null ? null : media.optJSONObject(0);
                 var match = new Edition(Provider.BRAINZ, releaseId, id, name, date(value(release, "date")),
                         value(release, "country"), value(first, "format"), title, credit, length,
-                        value(release.optJSONObject("release-group"), "id"), "Official".equals(value(release, "status")));
+                        value(release.optJSONObject("release-group"), "id"), "Official".equals(value(release, "status")), 0);
                 Edition existing = matches.get(releaseId);
                 if (existing == null || priority(query).compare(match, existing) < 0) matches.put(releaseId, match);
             }
@@ -198,7 +217,7 @@ final class ReleaseCatalog {
                     || !STORE_ID.matcher(song).matches() || !matches(query, title, artist) || !editionMatches(query, name)) continue;
             // Apple song dates can refer to an older single. Resolve the collection when selected.
             var edition = new Edition(Provider.APPLE, id, song, name, "", "US", "",
-                    title, LibraryText.credit(artist), track.optLong("trackTimeMillis"), "", true);
+                    title, LibraryText.credit(artist), track.optLong("trackTimeMillis"), "", true, track.optInt("trackNumber"));
             found.putIfAbsent(id + "/" + song, new CoverLinks(edition, appleArtwork(track)));
         }
     }
@@ -359,6 +378,34 @@ final class ReleaseCatalog {
         } else results.add(cover);
     }
 
+    private static boolean lowDetail(Bitmap image) {
+        int width = image.getWidth(), height = image.getHeight();
+        int[] pixels = new int[width * height];
+        image.getPixels(pixels, 0, width, 0, 0, width, height);
+        return lowDetail(pixels, width, height);
+    }
+
+    // One-split classifier for Android thumbnails, calibrated separately from desktop JPEGs.
+    static boolean lowDetail(int[] pixels, int width, int height) {
+        if (Math.min(width, height) < 112) return false;
+        int contrast = 0, curvature = 0;
+        for (int y = 0; y < 112; y++) {
+            int row = y * height / 112 * width;
+            int previous = 0, slope = 0;
+            for (int x = 0; x < 112; x++) {
+                int rgb = pixels[row + x * width / 112];
+                int gray = (299 * ((rgb >> 16) & 255) + 587 * ((rgb >> 8) & 255)
+                        + 114 * (rgb & 255) + 500) / 1000;
+                int delta = gray - previous;
+                if (x > 0) contrast += Math.abs(delta);
+                if (x > 1) curvature += Math.abs(delta - slope);
+                previous = gray;
+                slope = delta;
+            }
+        }
+        return contrast >= 112 * 111 && curvature * 111 <= 1.33951 * contrast * 110;
+    }
+
     private Cover loadCover(Edition edition, boolean group, String[] addresses, BooleanSupplier cancelled)
             throws IOException {
         IOException failure = null;
@@ -374,7 +421,8 @@ final class ReleaseCatalog {
                     try (var output = new FileOutputStream(image)) {
                         output.write(bytes);
                     }
-                    return new Cover(edition, group, address, image, preview.bitmap(), preview.width(), preview.height());
+                    boolean soft = Math.min(preview.width(), preview.height()) >= 250 && lowDetail(preview.bitmap());
+                    return new Cover(edition, group, address, image, preview.bitmap(), preview.width(), preview.height(), soft);
                 } catch (IOException error) {
                     if (image != null) image.delete();
                     preview.bitmap().recycle();
@@ -465,7 +513,7 @@ final class ReleaseCatalog {
             }
             if (!matches(query, title, artist)) continue;
             var edition = new Edition(Provider.DEEZER, albumId, trackId, name, releaseDate, "", "", title, artist,
-                    track.optLong("duration") * 1000, "", true);
+                    track.optLong("duration") * 1000, "", true, track.optInt("track_position"));
             result.put(trackId, new CoverLinks(edition, deezerArtwork(album)));
         }
         if (result.isEmpty() && partialFailure != null) throw partialFailure;
@@ -572,8 +620,19 @@ final class ReleaseCatalog {
         return !name.isEmpty() && (query.edition().isEmpty() || LibraryText.contains(LibraryText.key(name), LibraryText.key(query.edition()).split(" ")));
     }
 
+    // Pairwise logistic model shared with ui.editor.edition_score.
+    static double score(Query query, Edition edition) {
+        boolean album = !query.preferredAlbum().isEmpty()
+                && albumKey(edition.name()).equals(albumKey(query.preferredAlbum()));
+        boolean position = query.position() > 0 && query.position() == edition.position();
+        double proximity = query.duration() > 0 && edition.length() > 0
+                ? Math.max(0, 1 - Math.abs(query.duration() - edition.length()) / 2000.0) : 0;
+        return (album ? 4.309 : 0) + (position ? 3.926 : 0) + 2.100 * proximity;
+    }
+
     private static Comparator<Edition> priority(Query query) {
         return Comparator.comparing((Edition value) -> durationDiffers(query.duration(), value.length()))
+                .thenComparingDouble(value -> -score(query, value))
                 .thenComparing(value -> !albumKey(value.name()).equals(albumKey(query.preferredAlbum())))
                 .thenComparing(value -> !value.official())
                 .thenComparingLong(value -> query.duration() <= 0 || value.length() <= 0
@@ -667,7 +726,7 @@ final class ReleaseCatalog {
             connection.setReadTimeout(6000);
             connection.setInstanceFollowRedirects(false);
             try {
-                active = connection;
+                active.add(connection);
                 if (stopped) throw new IOException("Поиск остановлен.");
                 int status = connection.getResponseCode();
                 if (status == 404) return null;
@@ -683,7 +742,7 @@ final class ReleaseCatalog {
                     throw new HttpStatus(status);
                 }
             } finally {
-                active = null;
+                active.remove(connection);
                 connection.disconnect();
             }
         }

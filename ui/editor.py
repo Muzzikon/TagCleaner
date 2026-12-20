@@ -74,6 +74,41 @@ def check_saved_tags(records, rules, progress=None):
     return checks
 
 
+def editor_album_matches(context, album):
+    """Allow the editor's EP/Single spelling choices only on the same base title."""
+    from core.release_titles import same_album, title
+    from core.uniformity import album_base
+    if same_album(context, album):
+        return True
+    base = album_base(album)
+    return bool(base and base.casefold() == album_base(title(context)).casefold())
+
+
+def album_preference(values, records, rules=None):
+    """Use a collection rule or two matching manual approvals on distinct tracks."""
+    from core.uniformity import album_base, group_id, name_key
+    artist = name_key(values.get('albumartist') or values.get('artist'))
+    base = name_key(album_base(values.get('album')))
+    if not artist or artist == 'various artists' or not base:
+        return None
+    explicit = (rules or {}).get('canonical', {}).get(group_id('album', base, artist))
+    if explicit and name_key(album_base(explicit)) == base:
+        return explicit
+    titles = set()
+    names = set()
+    for row in records:
+        name = (row.get('_ui_name_approval') or {}).get('album')
+        if not name or name != row.get('album') or not row.get('title'):
+            continue
+        if name_key(row.get('albumartist') or row.get('artist')) != artist or name_key(album_base(name)) != base:
+            continue
+        titles.add(name_key(row['title']))
+        names.add(name)
+        if len(names) > 1:
+            return None
+    return next(iter(names)) if len(titles) >= 2 else None
+
+
 def preferred_spellings(values,rules=None):
     """Apply explicit library choices only to the same literal spelling group."""
     from core.uniformity import group_id,credit_names,credit_replace,name_key
@@ -201,11 +236,35 @@ def release_duration_warning(data,context):
             'Можно взять теги этого издания вручную. Перед записью проверьте версию и подтвердите выбор; автоматическое распознавание этим не подтверждается.')
 
 
+def edition_score(data, context):
+    """Pairwise logistic ranker. Only orders existing choices, never authorizes a write."""
+    import re
+
+    def album(value):
+        text = re.sub(r'[\W_]+', ' ', str(value or '').casefold()).strip()
+        return re.sub(r' (ep|single)$', '', text)
+
+    def number(value):
+        return str(value or '').split('/')[0].strip().lstrip('0')
+
+    saved = album(data.get('album'))
+    position = number(data.get('tracknumber'))
+    candidate = number(context.get('track_position') or context.get('track_number'))
+    try:
+        local = float(data.get('duration') or 0)
+        remote = float(context.get('duration') or 0)
+        proximity = max(0, 1 - abs(local - remote) / 2) if min(local, remote) > 0 else 0
+    except (TypeError, ValueError):
+        proximity = 0
+    return (4.309 * bool(saved and saved == album(context.get('title')))
+            + 3.926 * bool(position and position == candidate) + 2.100 * proximity)
+
+
 def release_check(data,context,values,index):
     # Identity matching gates linking the edition. Manual copying is separate.
     reason=release_choice_reason(data,context,values,allow_duration_mismatch=True)
     warning=release_duration_warning(data,context)
-    return {'index':index,'selectable':not bool(reason),'reason':reason,
+    return {'index':index,'rank':edition_score(data, context),'selectable':not bool(reason),'reason':reason,
             'requires_duration_review':not reason and bool(warning),'warning':warning}
 
 
@@ -259,10 +318,9 @@ def editor_info(data):
             'albumartist_proposal':proposal(data,(data.get('change_plan',{}).get('albumartist') or {}).get('proposed') or data.get('albumartist') or ''),
             'suggested_filename':suggested_filename(data)}
 
-def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_local_identity=False, apply_release=False, use_filename_identity=False, *, copy_release_fields=False, copy_release_track=False):
+def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_local_identity=False, apply_release=False, use_filename_identity=False, *, copy_release_fields=False, copy_release_track=False, history=()):
     """Recompute read-only suggestions for the current, unsaved editor state."""
     from core.uniformity import audit_records
-    from core.release_titles import same_album
     from core.release_credits import matches, authority, recognized_credit, matches_recognized_credit
     from core.album_artist import proposal
     from core.editor_identity import format_identity
@@ -302,6 +360,7 @@ def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_
     from core.filename_identity import proposal as filename_proposal,can_use_for_release
     filename=filename_proposal(data.get('file') or data['path'],entered['remixer'],reference_title=entered['title'])
     original=dict(entered)
+    remembered_album = None
     if apply_release:
         if context is None:raise ValueError('Выберите конкретное издание.')
         reason=release_choice_reason(data,context,entered,allow_duration_mismatch=True)
@@ -313,6 +372,10 @@ def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_
         for f in ('album','albumartist'):
             if original[f] and name_key(original[f])==name_key(entered[f]):entered[f]=original[f]
         entered=preferred_spellings(entered,rules)
+        preferred = album_preference(entered, history, rules)
+        if preferred and preferred != entered['album']:
+            if editor_album_matches(context, preferred):
+                entered['album'] = remembered_album = preferred
     working=copy.deepcopy(data)
     working.update(entered)
     # Approval validates saved values and source facts itself. Keep it so an
@@ -323,7 +386,7 @@ def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_
         f:{'current':v,'proposed':v,'status':'KEEP'} for f,v in entered.items()}}
     if use_filename_identity:context=None
     if context is not None:
-        if not same_album(context,entered['album']):
+        if not editor_album_matches(context,entered['album']):
             raise ValueError('Название альбома изменено. Выберите подходящее издание заново.')
         reason=release_choice_reason(data,context,entered,allow_duration_mismatch=True)
         if reason:raise ValueError(reason)
@@ -382,6 +445,8 @@ def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_
         albumartist={'value':entered['albumartist'],'basis':'manual_review','automatic':False,
                      'reason':'Ваш ручной выбор сохранён для этого поля и текущих данных источников.'}
     notes=[]
+    if remembered_album:
+        notes.append('По вашему выбору для этого альбома — ' + remembered_album)
     if context is not None:
         notes.append('Предложения пересчитаны для выбранного издания: '+str(context.get('title') or '')+
                      ' · '+str(context.get('date') or 'дата неизвестна')+' · '+str(context.get('source') or 'источник не указан')+'.')
@@ -539,10 +604,9 @@ def build_draft(data, command):
 def validate_release_choice(data, values, release,*,allow_duration_mismatch=False):
     """A confirmation cannot attach an unrelated edition to edited identity."""
     from core.release_credits import matches
-    from core.release_titles import same_album
     reason=release_choice_reason(data,release,values,allow_duration_mismatch=allow_duration_mismatch)
     if reason:raise ValueError(reason)
-    if not same_album(release,values['album']):
+    if not editor_album_matches(release,values['album']):
         raise ValueError('Альбом отличается от выбранного издания. Выберите подходящее издание или ручное заполнение.')
     expected=release_values(data,release)
     if any(values[f]!=expected[f] for f in ('date','tracknumber','discnumber')):

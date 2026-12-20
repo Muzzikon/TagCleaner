@@ -96,6 +96,8 @@ final class Workspace {
     private final AudioRecognition recognition;
     private final SharedPreferences preferences;
     private final SharedPreferences coverVerdicts;
+    private final SharedPreferences albumChoices;
+    private String proposedAlbum;
     private boolean indexed;
     private int persistedRevision = -1;
     int editorTab;
@@ -142,6 +144,7 @@ final class Workspace {
         trackOrder = new TrackOrder(files, context.getFilesDir());
         libraryIndex = new LibraryIndex(context.getFilesDir());
         preferences = context.getSharedPreferences("workspace", Context.MODE_PRIVATE);
+        albumChoices = context.getSharedPreferences("album_choices", Context.MODE_PRIVATE);
         coverVerdicts = context.getSharedPreferences("cover_verdicts", Context.MODE_PRIVATE);
         editorTab = preferences.getInt("editor_tab", 0);
         search = preferences.getString("search", "");
@@ -638,6 +641,37 @@ final class Workspace {
         return groups;
     }
 
+    private static String albumKey(JSONObject fields) {
+        String artist = fields.optString("albumartist").trim();
+        if (artist.isEmpty()) artist = fields.optString("artist").trim();
+        String base = LibraryText.base(fields.optString("album"));
+        if (artist.isEmpty() || artist.equalsIgnoreCase("Various Artists") || base.isEmpty()) return "";
+        return (artist + "\n" + base).toLowerCase(Locale.ROOT);
+    }
+
+    private void rememberAlbum(JSONObject fields, boolean explicit) {
+        String key = albumKey(fields);
+        if (key.isEmpty()) return;
+        String name = fields.optString("album");
+        String title = fields.optString("title").trim().toLowerCase(Locale.ROOT);
+        if (explicit) {
+            albumChoices.edit().putString("choice:" + key, name).apply();
+        } else if (!title.isEmpty()) {
+            String previous = albumChoices.getString("sample:" + key, "");
+            String otherTitle = albumChoices.getString("title:" + key, "");
+            var edit = albumChoices.edit();
+            if (previous.equals(name) && !otherTitle.equals(title)) edit.putString("learned:" + key, name);
+            else if (!previous.equals(name)) edit.remove("learned:" + key);
+            edit.putString("sample:" + key, name).putString("title:" + key, title).apply();
+        }
+    }
+
+    String preferredAlbum(JSONObject fields) {
+        String key = albumKey(fields);
+        if (key.isEmpty()) return "";
+        return albumChoices.getString("choice:" + key, albumChoices.getString("learned:" + key, ""));
+    }
+
     void renameAlbum(List<Row> group, String name) {
         if (busy) return;
         var changes = new LinkedHashMap<Row, String>();
@@ -691,6 +725,7 @@ final class Workspace {
         }, result -> {
             message = (cancelled.get() ? "Остановлено. " : "") + "Обновлено треков · " + result[0]
                     + " из " + changes.size();
+            if (result[0] == changes.size()) rememberAlbum(group.get(0).tags.fields(), true);
             if (result[1] == 1) storageNotice = new StorageRequest(() -> renameAlbum(group, name), false);
             else if (!cancelled.get() && result[0] < changes.size()) message += ". Проверьте фильтр «Ошибки».";
         });
@@ -720,6 +755,12 @@ final class Workspace {
                     saveQueue();
                 }
                 detail = saved.refreshed();
+                if (detail.readFailure() == null && !coverOnly
+                        && !updates.optString("album").equals(selected.tags().fields().optString("album"))
+                        && !updates.optString("album").equals(proposedAlbum)) {
+                    rememberAlbum(detail.tags().fields(), false);
+                }
+                proposedAlbum = null;
                 setDraftFromTags();
             } else if (saved.result() == Documents.Save.UNCHANGED) {
                 draft = fieldsCopy(selected.tags().fields());
@@ -796,6 +837,7 @@ final class Workspace {
         releases = new ArrayList<>();
         replaceCoverResults(new ArrayList<>());
         chosenEdition = null;
+        proposedAlbum = null;
         releaseNotice = null;
         showReleaseResults = false;
         showCoverResults = false;
@@ -807,8 +849,10 @@ final class Workspace {
     }
 
     ReleaseCatalog.Query catalogQuery(String artist, String title, String edition) {
+        String number = draft.optString("tracknumber").split("/", 2)[0].trim();
+        int position = number.matches("[0-9]{1,6}") ? Integer.parseInt(number) : 0;
         return new ReleaseCatalog.Query(artist.trim(), title.trim(), edition.trim(), draft.optString("album").trim(),
-                Math.round(detail.tags().duration() * 1000));
+                Math.round(detail.tags().duration() * 1000), position);
     }
 
     void searchReleases(ReleaseCatalog.Query query) {
@@ -919,12 +963,13 @@ final class Workspace {
         recognitionDone = 0;
         submit("Сравниваем звучание выбранных треков…", true, () -> {
             var results = new ArrayList<LocalComparison>();
+            var windows = new AudioRecognition.ReferenceWindows();
             String referenceSignature = files.signature(reference.track);
             for (Row row : targets) {
                 if (cancelled.get()) break;
                 try {
                     String signature = files.signature(row.track);
-                    AudioRecognition.Comparison match = recognition.compare(reference.track.uri(), row.track.uri(), cancelled::get);
+                    AudioRecognition.Comparison match = recognition.compare(reference.track.uri(), row.track.uri(), windows, cancelled::get);
                     if (!signature.equals(files.signature(row.track)) || !referenceSignature.equals(files.signature(reference.track))) {
                         throw new IllegalStateException("Файл изменился во время сравнения.");
                     }
@@ -1020,6 +1065,8 @@ final class Workspace {
             JSONObject formatted = files.clean(new JSONObject(choice.tags()));
             var tags = new LinkedHashMap<String, String>();
             for (String field : FIELDS) tags.put(field, formatted.optString(field));
+            String preferred = preferredAlbum(formatted);
+            if (!preferred.isEmpty()) tags.put("album", preferred);
             return new ReleaseCatalog.Choice(choice.edition(), tags, choice.barcode());
         }, choice -> {
             if (cancelled.get()) message = "Запрос остановлен.";
@@ -1036,6 +1083,7 @@ final class Workspace {
             String value = choice.tags().get(field);
             if (value != null && !value.isEmpty()) put(draft, field, value);
         }
+        proposedAlbum = choice.tags().get("album");
         chosenEdition = choice.edition();
         detailRevision++;
         setMessage("Данные релиза в черновике. Проверьте поля и подтвердите правки галочкой.");
@@ -1066,9 +1114,7 @@ final class Workspace {
                     }
                     String empty = selected == null ? "Подходящие обложки не найдены."
                             : "Обложка этого издания не найдена в каталоге.";
-                    String found = candidates.isEmpty() ? empty : "Выберите обложку для предпросмотра.";
-                    message = result.warning().isEmpty() ? found
-                            : candidates.isEmpty() ? result.warning() : found + "\n" + result.warning();
+                    message = candidates.isEmpty() && result.warning().isEmpty() ? empty : result.warning();
                     listRevision++;
                     detailRevision++;
                 });

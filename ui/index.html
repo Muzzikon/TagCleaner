@@ -200,7 +200,7 @@ function renderCoverPicker(){
  $('coverSearchErrors').textContent=(c.diagnosis_outcome==='partial'?'Часть источников недоступна. Найденные обложки можно выбрать и сохранить.\n':'')+(c.errors||[]).join('\n');
  $('coverFindBtn').textContent=c.checked_at?'Обновить варианты':'Найти обложки';
  $('coverCandidatesTitle').textContent='Варианты обложек'+(c.candidates?.length?' · '+c.candidates.length:'');
- coverMarkup('coverCandidates',(c.candidates||[]).map(x=>`<button type="button" class="cover-choice ${coverCandidateKey(x)===coverChoice?'chosen':''}" data-cover-action aria-pressed="${coverCandidateKey(x)===coverChoice}" onclick="chooseCover('${coverCandidateKey(x)}')"><img src="${esc(x.preview)}" alt="Обложка ${esc(x.release||'издания')}"><strong>${esc(x.release||'Издание')}</strong><span>${esc(x.artist||'')} · ${esc(x.title||'')}</span><span>${esc(x.source)}${x.publication_kind==='track'?' · обложка трека':x.release_type==='Single'?' · сингл':''}${x.date?' · '+esc(x.date):''} · ${x.width} × ${x.height}</span>${x.upscale?`<span>${x.upscale.crop?'Обрезано 1:1 · из':'Увеличено с'} ${x.upscale.original_width} × ${x.upscale.original_height} · ${esc(x.upscale.method)}</span>`:''}${x.needs_review?'<span class="cover-review-note">Проверьте расхождения</span>':''}</button>`).join('')||'<p class="muted">Вариантов пока нет. Нажмите «Найти обложки» или добавьте свой файл.</p>');
+ coverMarkup('coverCandidates',(c.candidates||[]).map(x=>`<button type="button" class="cover-choice ${coverCandidateKey(x)===coverChoice?'chosen':''}" data-cover-action aria-pressed="${coverCandidateKey(x)===coverChoice}" onclick="chooseCover('${coverCandidateKey(x)}')"><img src="${esc(x.preview)}" alt="Обложка ${esc(x.release||'издания')}"><strong>${esc(x.release||'Издание')}</strong><span>${esc(x.artist||'')} · ${esc(x.title||'')}</span><span>${esc(x.source)}${x.publication_kind==='track'?' · обложка трека':x.release_type==='Single'?' · сингл':''}${x.date?' · '+esc(x.date):''} · ${x.width} × ${x.height}</span>${x.low_detail?'<span class="cover-review-note">Мало деталей · проверьте крупный план</span>':''}${x.upscale?`<span>${x.upscale.crop?'Обрезано 1:1 · из':'Увеличено с'} ${x.upscale.original_width} × ${x.upscale.original_height} · ${esc(x.upscale.method)}</span>`:''}${x.needs_review?'<span class="cover-review-note">Проверьте расхождения</span>':''}</button>`).join('')||'<p class="muted">Вариантов пока нет. Нажмите «Найти обложки» или добавьте свой файл.</p>');
  coverMarkup('coverChosenFacts',choice?`<strong>${esc(choice.release||'Выбранное изображение')}</strong><p>${esc(choice.match_note||'Загружено вами.')}</p>${/^https:\/\//.test(choice.source_url||'')?`<a href="${esc(choice.source_url)}" target="_blank" rel="noopener noreferrer">Источник: ${esc(choice.source||'открыть')}</a>`:''}`:'');
  updateCoverUpscaleControls();
  $('coverChoiceEmpty').hidden=!!imageSource;
@@ -731,7 +731,7 @@ function renderAudioComparison(){
  $('outcomeText').textContent=rows.map(row=>{
   if(row.error)return `${row.file}\nНе удалось сравнить: ${row.error}`;
   const scores=(row.windows||[]).map(window=>window?`${Math.round(window.similarity*100)}%`:'недостаточно данных').join(' · ');
-  const verdict=row.matches?'Звучание совпадает в двух фрагментах':row.windows_match?'Фрагменты совпадают, длительность различается':'Совпадение записи не подтверждено';
+  const verdict=row.matches?'Совпали все проверенные фрагменты':row.windows_match?'Фрагменты совпадают, длительность различается':row.windows?.length===3?'Совпадение в середине трека не подтверждено':'Совпадение записи не подтверждено';
   return `${row.file}\n${verdict}\nСходство отпечатков: ${scores} · Разница длительности: ${row.duration_difference} с`;
  }).join('\n\n')||'Сравнение остановлено до первого результата.';
 }
@@ -856,6 +856,8 @@ function renderEditorReleaseOptions(){
  let query=normalizeTrackSearch($('releaseQuery')?.value||'');
  let matchesQuery=r=>query&&[r.context.title,...(r.context.search_aliases||[])].some(title=>query.split(' ').every(word=>normalizeTrackSearch(title||'').includes(word)));
  let all=[...editorData.editor.releases].sort((a,b)=>Number(!!matchesQuery(b))-Number(!!matchesQuery(a))||
+  Number(!!a.requires_duration_review)-Number(!!b.requires_duration_review)||
+  (b.rank||0)-(a.rank||0)||
   Number(compilation(a)||false)-Number(compilation(b)||false)||
   (a.context.date||'9999').localeCompare(b.context.date||'9999'));
  let available=all.filter(r=>r.selectable!==false);

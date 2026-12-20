@@ -1,5 +1,7 @@
 """Local comparison of separate parts of two recordings using Chromaprint."""
+import hashlib
 import json
+from functools import lru_cache
 import math
 import shutil
 import struct
@@ -122,13 +124,18 @@ def compare_fingerprints(first, second):
     return {'similarity': best[0][0], 'frames': best[0][1], 'offset': best[1]}
 
 
+@lru_cache(maxsize=256)
+def _cached_window(path, content_hash, start, length, tools):
+    return tuple(_window(path, start, length, tools))
+
+
 def compare_selected(records, progress=None, cancelled=None):
     """Compare the first selection to each remaining track; never write metadata."""
     if len(records) < 2:
         raise ValueError('Выберите два или больше треков для сравнения.')
     tools = _tools()
     reference = records[0]
-    cache = {}
+
 
     def checked_duration(record):
         signature = file_signature(record['path'])
@@ -138,39 +145,43 @@ def compare_selected(records, progress=None, cancelled=None):
         if not math.isfinite(duration) or duration <= 0:
             from core.fingerprint import _probe_duration
             duration = _probe_duration(record['path'], tools[0])
-        return duration, signature
+        # Tag editors can restore the timestamp even when replacing audio.
+        digest = hashlib.sha256()
+        with open(record['path'], 'rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                if cancelled and cancelled():
+                    raise InterruptedError('Сравнение отменено.')
+                digest.update(chunk)
+        return duration, signature, digest.digest()
 
-    def fingerprints(record, signature, windows):
+    def fingerprints(record, signature, digest, windows):
         for start, length in windows:
             if cancelled and cancelled():
                 raise InterruptedError('Сравнение отменено.')
-            key = (signature['path'], start, length)
-            if record is reference:
-                if key not in cache:
-                    cache[key] = _window(record['path'], start, length, tools)
-                fingerprint = cache[key]
-            else:
-                fingerprint = _window(record['path'], start, length, tools)
+            fingerprint = _cached_window(record['path'], digest, start, length, tools)
             if file_signature(record['path']) != signature:
                 raise ValueError('Файл изменился во время сравнения.')
             yield fingerprint
 
-    reference_duration, reference_signature = checked_duration(reference)
+    try:
+        reference_duration, reference_signature, reference_hash = checked_duration(reference)
+    except InterruptedError:
+        return []
     results = []
     for index, record in enumerate(records[1:], 1):
         if cancelled and cancelled():
             break
         row = {'path': record['path'], 'file': record['file'], 'matches': False, 'windows': []}
         try:
-            duration, signature = checked_duration(record)
+            duration, signature, digest = checked_duration(record)
             common = min(reference_duration, duration)
             length = min(24, int(common / 2))
             if length < 9:
                 raise ValueError('Для сравнения двух фрагментов требуется хотя бы 18 секунд аудио.')
             starts = (round(common / 4 - length / 2), round(common * 3 / 4 - length / 2))
             windows = [(max(0, start), length) for start in starts]
-            first = fingerprints(reference, reference_signature, windows)
-            second = fingerprints(record, signature, windows)
+            first = fingerprints(reference, reference_signature, reference_hash, windows)
+            second = fingerprints(record, signature, digest, windows)
             comparisons = [compare_fingerprints(a, b) for a, b in zip(first, second)]
             row['windows'] = comparisons
             row['duration_difference'] = round(abs(reference_duration - duration), 2)
@@ -178,6 +189,14 @@ def compare_selected(records, progress=None, cancelled=None):
                 strong = all(comparison['similarity'] >= .95 for comparison in comparisons)
                 aligned = abs(comparisons[0]['offset'] - comparisons[1]['offset']) <= 3
                 row['windows_match'] = all(comparison['similarity'] >= .90 for comparison in comparisons) and (strong or aligned)
+                # Check the gap between the two probes only for likely matches.
+                if row['windows_match'] and common >= 72:
+                    middle = [(round(common / 2 - 6), 12)]
+                    a = next(fingerprints(reference, reference_signature, reference_hash, middle))
+                    b = next(fingerprints(record, signature, digest, middle))
+                    center = compare_fingerprints(a, b)
+                    comparisons.insert(1, center)
+                    row['windows_match'] = center is not None and center['similarity'] >= .90
                 row['matches'] = row['windows_match'] and row['duration_difference'] <= max(2.0, common * .03)
             if file_signature(reference['path']) != reference_signature:
                 raise ValueError('Опорный файл изменился во время сравнения.')
