@@ -31,6 +31,12 @@ def suggested_filename(data):
     source = Path(data['path'])
     if not artist or not title:
         return source.name
+    # Separate an act's own ampersand from the collaboration join.
+    band = r'Dodge & Fuski'
+    other = r'[^,;&]+'
+    pair = re.fullmatch(rf'({band})\s*(?:,|&)\s*({other})|({other})\s*(?:,|&)\s*({band})', artist, re.I)
+    if pair:
+        artist = ' x '.join(part.strip() for part in pair.groups() if part)
     # Fullwidth lookalikes are filename-only substitutes, never tag values.
     replacements = {':':_FILENAME_COLON, '?':_FILENAME_QUESTION}
     stem = _INVALID.sub(lambda match: replacements.get(match.group(0), '_'),

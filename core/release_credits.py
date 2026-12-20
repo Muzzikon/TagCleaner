@@ -235,6 +235,7 @@ def preserve_spelling(names,artist,title=''):
 
 def apply(artist,title,roles):
     from core.naming import ensure_feature_credit_in_title
+    from core.verified_spellings import artist_credit
     from core.version_authors import version_author_options
     if not roles or roles.get('conflict'):return {'artist':artist,'title':title}
     # Only edition-scoped, documented spelling repairs are permitted here.
@@ -249,7 +250,10 @@ def apply(artist,title,roles):
     verified=roles['context'].get('credit_roles_verified')
     primary=list(roles['primary']) if verified else preserve_spelling(roles['primary'],artist,title)
     featured=list(roles['featured']) if verified else preserve_spelling(roles['featured'],artist,title)
-    known=primary+featured+roles.get('aliases',[])
+    primary = [artist_credit(name) for name in primary]
+    featured = [artist_credit(name) for name in featured]
+    artist = artist_credit(artist)
+    known = primary + featured + roles.get('aliases', [])
     from core.recording_credit import source_names
     entered=source_names(artist,title,known)
     remixers={key(n) for o in version_author_options(title) for n in split_credit_entities(o['author'])}
@@ -272,4 +276,4 @@ def apply(artist,title,roles):
             return match[1]+canonical_entity_list(featured)
         result_title=re.sub(r'(?i)(\b(?:feat\.?|ft\.?|featuring|with)\s+)([^()\[\]]+)',verified_feature,result_title)
     if featured:result_title=ensure_feature_credit_in_title(result_title,roles.get('feature_role') or 'feat.',canonical_entity_list(featured))
-    return {'artist':canonical_entity_list([*primary,*extras]),'title':result_title}
+    return {'artist':artist_credit(canonical_entity_list([*primary,*extras])),'title':result_title}

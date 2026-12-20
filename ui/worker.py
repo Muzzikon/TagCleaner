@@ -82,7 +82,7 @@ builtins.input = ask
 
 def main():
     global library_cache
-    emit('started', pid=os.getpid(), ui_api_version=61)
+    emit('started', pid=os.getpid(), ui_api_version=62)
     request = json.loads(sys.stdin.readline())
     from core.library_cache import LibraryCache
     library_cache = LibraryCache(ROOT/'ui_runtime/library.sqlite3')
@@ -242,21 +242,36 @@ def main():
     pending_kind = 'tags'
     searches = {}
     search_lock = threading.Lock()
+    active_searches = {}
+    search_slots = threading.BoundedSemaphore(3)
 
     def update_audio_warnings(updates):
         changed = flag_duplicate_identities(results)
         already_updated = {update['index'] for update in updates}
         updates.extend({'index':index, 'item':results[index]} for index in changed if index not in already_updated)
 
-    def find_releases(command, snapshot):
+    def find_releases(command, snapshot, stopped):
+        from asyncio import CancelledError
+        def checkpoint(_message):
+            if stopped.is_set():
+                raise CancelledError()
+
         request_id = command['request_id']
         try:
             from core.release_discovery import discover
-            contexts,warnings=discover(snapshot,command['artist'],command['title'],command.get('album_query',''),command.get('source_url',''))
+            with search_slots:
+                checkpoint('')
+                contexts, warnings = discover(snapshot, command['artist'], command['title'],
+                                              command.get('album_query', ''), command.get('source_url', ''), checkpoint)
             error=None
+        except CancelledError:
+            return
         except Exception as failure:
             contexts,warnings,error=[],[],str(failure)
         with search_lock:
+            active_searches.pop(request_id, None)
+            if stopped.is_set():
+                return
             searches[request_id]=(snapshot['path'],snapshot.get('analysis_file_signature'),contexts,warnings,error)
         emit('release_search_ready',path=snapshot['path'],request_id=request_id)
 
@@ -503,7 +518,16 @@ def main():
                      upscaled_choices=upscaled_choices, imported_choices=imported_choices, summary=summary, message=message)
             elif action == 'release_search':
                 index=command['index']
-                threading.Thread(target=find_releases,args=(command,copy.deepcopy(results[index])),daemon=True).start()
+                stopped = threading.Event()
+                with search_lock:
+                    active_searches[command['request_id']] = stopped
+                threading.Thread(target=find_releases, args=(command, copy.deepcopy(results[index]), stopped), daemon=True).start()
+            elif action == 'release_cancel':
+                with search_lock:
+                    stopped = active_searches.pop(command['request_id'], None)
+                    if stopped:
+                        stopped.set()
+                    searches.pop(command['request_id'], None)
             elif action == 'release_search_sync':
                 request_id=command['request_id']
                 with search_lock:

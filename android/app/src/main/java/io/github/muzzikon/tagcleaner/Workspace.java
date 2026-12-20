@@ -33,7 +33,8 @@ import java.util.function.Consumer;
 final class Workspace {
     static final String[] FIELDS = {"title", "artist", "album", "albumartist", "date", "tracknumber", "discnumber", "remixer"};
     static final String[] LABELS = {"Название", "Исполнитель", "Альбом", "Исполнитель альбома", "Дата", "Номер трека", "Номер диска", "Ремиксер"};
-    static final String[] FILTERS = {"Все треки", "С обложкой", "Не обработаны", "Обложка не найдена", "Очередь обложек", "Ошибки"};
+    static final int ARTISTS = 6;
+    static final String[] FILTERS = {"Все треки", "С обложкой", "Не обработаны", "Обложка не найдена", "Очередь обложек", "Ошибки", "По исполнителю"};
 
     static final class Row {
         Documents.Track track;
@@ -42,21 +43,24 @@ final class Workspace {
         String error;
         boolean noCandidate;
         String search;
+        String participants;
         long modified;
 
         Row(Documents.Track track) {
             this.track = track;
             key = Documents.identity(track.uri());
             modified = track.modified();
-            search = track.name().toLowerCase(Locale.ROOT);
+            search = LibraryText.key(track.name());
         }
 
         void update(Documents.Tags tags) {
             if (this.tags != null && !this.tags.signature().equals(tags.signature())) noCandidate = false;
             this.tags = new Documents.Tags(tags.fields(), tags.duration(), tags.hasCover(), tags.signature(), tags.modified(), null);
             modified = tags.modified();
-            search = (track.name() + " " + tags.fields().optString("title") + " "
-                    + tags.fields().optString("artist") + " " + tags.fields().optString("album")).toLowerCase(Locale.ROOT);
+            participants = null;
+            search = LibraryText.key(track.name() + " " + tags.fields().optString("title") + " "
+                    + tags.fields().optString("artist") + " " + tags.fields().optString("album")
+                    + " " + tags.fields().optString("albumartist") + " " + tags.fields().optString("remixer"));
             if (tags.hasCover()) noCandidate = false;
         }
     }
@@ -87,6 +91,8 @@ final class Workspace {
     private final TrackOrder trackOrder;
     private final LibraryIndex libraryIndex;
     private final ReleaseCatalog catalog;
+    private ReleaseCatalog searchTask;
+    private static final ExecutorService SEARCH = Executors.newFixedThreadPool(2);
     private final AudioRecognition recognition;
     private final SharedPreferences preferences;
     private final SharedPreferences coverVerdicts;
@@ -613,6 +619,83 @@ final class Workspace {
         });
     }
 
+    record Album(String artist, String name) {}
+
+    Map<Album, List<Row>> albumGroups() {
+        var groups = new LinkedHashMap<Album, List<Row>>();
+        for (Row row : rows) {
+            if (row.tags == null || row.error != null) continue;
+            JSONObject fields = row.tags.fields();
+            String artist = fields.optString("albumartist").trim();
+            if (artist.isEmpty()) artist = fields.optString("artist").trim();
+            String name = LibraryText.base(fields.optString("album"));
+            if (artist.isEmpty() || name.isEmpty()) continue;
+            var album = new Album(artist, name);
+            groups.computeIfAbsent(album, ignored -> new ArrayList<>()).add(row);
+        }
+        groups.values().removeIf(group -> group.stream()
+                .map(row -> row.tags.fields().optString("album")).distinct().limit(2).count() < 2);
+        return groups;
+    }
+
+    void renameAlbum(List<Row> group, String name) {
+        if (busy) return;
+        var changes = new LinkedHashMap<Row, String>();
+        for (Row row : group) {
+            if (!name.equals(row.tags.fields().optString("album"))) changes.put(row, row.tags.signature());
+        }
+        if (changes.isEmpty()) return;
+        Detail opened = detail;
+        submit("Обновляем название альбома…", true, () -> {
+            int saved = 0;
+            int processed = 0;
+            boolean access = false;
+            for (var entry : changes.entrySet()) {
+                if (cancelled.get()) break;
+                Row row = entry.getKey();
+                try {
+                    var updates = new JSONObject().put("album", name);
+                    Documents.Save result = files.edit(row.track, entry.getValue(), updates, null, null);
+                    if (result == Documents.Save.ACCESS_REQUIRED) {
+                        access = true;
+                        break;
+                    }
+                    if (result == Documents.Save.DATE_BLOCKED) {
+                        throw new IllegalStateException("Хранилище не позволяет сохранить дату файла.");
+                    }
+                    boolean visible = opened != null && opened.row() == row;
+                    var tags = files.inspect(row.track, visible);
+                    boolean backup = visible && files.hasBackup(row.track.uri());
+                    ui.post(() -> {
+                        if (advanceQueue(row, entry.getValue(), tags.signature())) saveQueue();
+                        row.update(tags);
+                        row.error = null;
+                        if (visible) {
+                            detail = new Detail(row, tags, backup, null);
+                            setDraftFromTags();
+                        }
+                        listRevision++;
+                    });
+                    saved++;
+                } catch (Exception error) {
+                    String reason = errorText(error);
+                    ui.post(() -> {
+                        row.error = reason;
+                        listRevision++;
+                    });
+                }
+                int count = ++processed;
+                ui.post(() -> setMessage("Проверено треков · " + count + " из " + changes.size()));
+            }
+            return new int[]{saved, access ? 1 : 0};
+        }, result -> {
+            message = (cancelled.get() ? "Остановлено. " : "") + "Обновлено треков · " + result[0]
+                    + " из " + changes.size();
+            if (result[1] == 1) storageNotice = new StorageRequest(() -> renameAlbum(group, name), false);
+            else if (!cancelled.get() && result[0] < changes.size()) message += ". Проверьте фильтр «Ошибки».";
+        });
+    }
+
     void save(Uri export, boolean coverOnly) {
         if (detail == null || detail.readFailure() != null || busy) return;
         Detail selected = detail;
@@ -730,18 +813,40 @@ final class Workspace {
 
     void searchReleases(ReleaseCatalog.Query query) {
         if (detail == null || busy) return;
-        submit("Ищем релизы в трёх каталогах…", true, () -> catalog.releases(query, cancelled::get), result -> {
-            if (cancelled.get()) {
-                message = "Поиск остановлен.";
-                return;
+        reconcileCancelled.set(true);
+        ReleaseCatalog request = catalog.newSearch();
+        searchTask = request;
+        busy = canCancel = true;
+        setMessage("Ищем релизы в трёх каталогах…");
+        SEARCH.execute(() -> {
+            if (request.stopped()) return;
+            try {
+                var result = request.releases(query, request::stopped);
+                ui.post(() -> {
+                    if (searchTask != request) return;
+                    searchTask = null;
+                    busy = canCancel = false;
+                    showReleases(result);
+                    notifyChange();
+                });
+            } catch (RuntimeException error) {
+                ui.post(() -> {
+                    if (searchTask != request) return;
+                    searchTask = null;
+                    busy = canCancel = false;
+                    setMessage(errorText(error));
+                });
             }
-            releases = result.items();
-            showReleaseResults = !releases.isEmpty();
-            String found = releases.isEmpty() ? "Релизы для этого трека не найдены." : "Найдено релизов · " + releases.size();
-            message = result.warning().isEmpty() ? found
-                    : releases.isEmpty() ? result.warning() : found + "\n" + result.warning();
-            detailRevision++;
         });
+    }
+
+    private void showReleases(ReleaseCatalog.Result<ReleaseCatalog.Edition> result) {
+        releases = result.items();
+        showReleaseResults = !releases.isEmpty();
+        String found = releases.isEmpty() ? "Релизы для этого трека не найдены." : "Найдено релизов · " + releases.size();
+        message = result.warning().isEmpty() ? found
+                : releases.isEmpty() ? result.warning() : found + "\n" + result.warning();
+        detailRevision++;
     }
 
     void recognizeAudio(List<Row> requested) {
@@ -1147,10 +1252,18 @@ final class Workspace {
     private static String key(Row row) { return row.key; }
 
     List<Row> filtered() {
-        String query = search.trim().toLowerCase(Locale.ROOT);
+        String[] words = LibraryText.key(search).split(" ");
         var result = new ArrayList<Row>();
         for (Row row : rows) {
-            if (!row.search.contains(query)) continue;
+            if (filter == ARTISTS) {
+                if (row.tags == null) continue;
+                if (row.participants == null) {
+                    var fields = row.tags.fields();
+                    row.participants = LibraryText.participants(fields.optString("artist"),
+                            fields.optString("remixer"), fields.optString("title"));
+                }
+                if (!LibraryText.contains(row.participants, words)) continue;
+            } else if (!LibraryText.contains(row.search, words)) continue;
             boolean hasCover = row.tags != null && row.tags.hasCover();
             boolean include = switch (filter) {
                 case 1 -> hasCover;
@@ -1172,12 +1285,21 @@ final class Workspace {
     }
 
     void cancel() {
+        if (searchTask != null) {
+            searchTask.stop();
+            searchTask = null;
+            busy = canCancel = false;
+            setMessage("Поиск остановлен.");
+            return;
+        }
         cancelled.set(true);
         setMessage("Останавливаем после текущего файла или запроса…");
     }
 
     void close() {
-        cancelled.set(true);
+        if (searchTask != null) cancel();
+        reconcileCancelled.set(true);
+        if (canCancel) cancelled.set(true);
         listener = null;
         discardCoverPreview();
         replaceCoverResults(new ArrayList<>());

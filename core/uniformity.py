@@ -30,7 +30,16 @@ def validate_rules(values=None):
 
 def clean(value):return re.sub(r'\s+',' ',unicodedata.normalize('NFC',str(value or ''))).strip()
 def name_key(value):return re.sub(r'\s*[:：]\s*',':',clean(value).casefold())
+def album_base(value):
+    base = re.sub(r'(?i)(?:\s+(?:[-–—]\s*)?(?:EP|Single|\(EP\)|\(Single\)))+$', '', clean(value))
+    return base or clean(value)
+
+def album_options(base):
+    return (base, base + ' - EP', base + ' - Single')
+
 def group_id(kind,value,context=''):
+    if kind == 'album' and context:
+        value = album_base(value)
     return hashlib.sha256(json.dumps([kind,name_key(value),context],ensure_ascii=True).encode()).hexdigest()
 
 def feat_style(value):
@@ -109,7 +118,10 @@ def known_spellings(records):
             if value:
                 context=name_key(d.get('albumartist') or d.get('artist')) if field=='album' else ''
                 for part in ([value] if field=='album' else credit_names(value)):
-                    result[group_id('album' if field=='album' else 'name',part,context)].add(part)
+                    choices = result[group_id('album' if field=='album' else 'name',part,context)]
+                    choices.add(part)
+                    if context:
+                        choices.update(album_options(album_base(part)))
     return result
 
 def multi_fields(data):
@@ -121,6 +133,7 @@ def multi_fields(data):
 
 def audit_records(records,rules=None,*,reuse=None,changed_paths=None,previous_groups=None):
     rules=validate_rules(rules);buckets=defaultdict(Counter);where={}
+    albums = {}
     for d in records:
         for field in ('artist','albumartist','remixer','album'):
             value=clean(d.get(field))
@@ -128,6 +141,8 @@ def audit_records(records,rules=None,*,reuse=None,changed_paths=None,previous_gr
             context=name_key(d.get('albumartist') or d.get('artist')) if field=='album' else ''
             for part in ([value] if field=='album' else credit_names(value)):
                 gid=group_id('album' if field=='album' else 'name',part,context)
+                if field == 'album' and context:
+                    albums[gid] = (clean(d.get('albumartist') or d.get('artist')), album_base(part))
                 buckets[gid][part]+=1;where.setdefault((d['path'],field),[]).append((gid,part))
     groups=[];group_map={}
     if rules['name_variants']:
@@ -137,6 +152,11 @@ def audit_records(records,rules=None,*,reuse=None,changed_paths=None,previous_gr
             variants=sorted(counts,key=lambda v:(-counts[v],v.casefold(),v))
             group={'id':gid,'variants':[{'value':v,'count':counts[v]} for v in variants],
                    'suggested':variants[0],'chosen':chosen,'label':variants[0]}
+            if gid in albums:
+                artist, base = albums[gid]
+                group['variants'].extend({'value': value, 'count': 0}
+                                         for value in album_options(base) if value not in counts)
+                group['label'] = f'Альбом · {artist} — {base}'
             groups.append(group);group_map[gid]=group
     groups.sort(key=lambda g:g['label'].casefold())
     # Rebuild cheap collection-wide spelling groups, but reuse unchanged
@@ -207,18 +227,20 @@ def audit_records(records,rules=None,*,reuse=None,changed_paths=None,previous_gr
                 for gid,part in where.get((data['path'],field),[]):
                     group=group_map.get(gid)
                     if not group:continue
-                    if (not rules['recheck_confirmed'] or data.get('_audit_confirmed_after_recheck')) and (data.get('_ui_name_approval') or {}).get(field) == value:continue
+                    if field != 'album' and (not rules['recheck_confirmed'] or data.get('_audit_confirmed_after_recheck')) and (data.get('_ui_name_approval') or {}).get(field) == value:continue
                     chosen=group['chosen']
                     proposed=credit_replace(target,part,chosen) if chosen and field!='album' else chosen
                     if chosen and target!=proposed:
                         issue('name_variant',field,'Написание отличается от выбранного вами.',proposed,True,gid);target=proposed
                     elif not chosen:
-                        issue('name_variant',field,'В коллекции есть разные написания. Укажите своё в редакторе или подтвердите текущее. Ручной выбор запоминается для этого трека.',None,False,gid)
+                        reason = ('Выберите название для всего альбома в настройках диагностики.'
+                                  if field == 'album' else 'Выберите написание в настройках диагностики или подтвердите текущее.')
+                        issue('name_variant', field, reason, None, False, gid)
                 if rules['verified_names']:
                     from core.verified_spellings import field_value
                     verified=field_value(field,target)
                     if verified!=target:
-                        issue('verified_name',field,"Официальное написание Hi I'm Ghost без запятой: hiimghostsound.com; Firepower Records.",verified,True)
+                        issue('verified_name',field,"Проверенное написание имени или повтор одного исполнителя.",verified,True)
                         target=verified
                 if field in proposals:proposals[field]=target
             for field in ('artist','title'):
@@ -240,7 +262,8 @@ def audit_records(records,rules=None,*,reuse=None,changed_paths=None,previous_gr
                 from core.file_renamer import suggested_filename
                 expected=suggested_filename(data)
                 if expected!=Path(data['path']).name:issue('filename','file','Имя файла отличается от шаблона «Исполнитель - Название». Переименуйте отдельно по сохранённым тегам.',expected)
-            if rules['single_album']:
+            if rules['single_album'] and not any(gid in group_map or gid in rules['canonical']
+                                                  for gid, _ in where.get((data['path'], 'album'), ())):
                 from core.release_titles import decide as single_album
                 # Semantic cleanup must refine, not undo, the chosen spelling.
                 policy=single_album({**data,'album':proposals.get('album',current['album'])})

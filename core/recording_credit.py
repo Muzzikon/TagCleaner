@@ -30,6 +30,10 @@ def roles(artist,title,known_entities=()):
 
 
 def same_names(left,right):
+    def project(name):
+        return {'snails': 'SLUGZ', 'ewun': 'Kill the Noise'}.get(name.casefold(), name)
+    left = [project(n) for n in left]
+    right = [project(n) for n in right]
     left=list({compact(n):n for n in left if compact(n)}.values())
     right=list({compact(n):n for n in right if compact(n)}.values())
     if not left or len(left)!=len(right):return False

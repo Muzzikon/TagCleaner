@@ -1,6 +1,6 @@
 # TagCleaner для Android
 
-**[Скачать APK 1.5.2](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.5.2/TagCleaner-Android-1.5.2.apk)** · [Релиз и контрольные суммы](https://github.com/Muzzikon/TagCleaner/releases/tag/android-v1.5.2)
+**[Скачать APK 1.6.1](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.6.1/TagCleaner-Android-1.6.1.apk)** · [Релиз и контрольные суммы](https://github.com/Muzzikon/TagCleaner/releases/tag/android-v1.6.1)
 
 Android-версия открывает папки и отдельные аудиофайлы через системный выбор файлов. На узком экране список и карточка трека открываются по очереди. В широком окне список и редактор видны рядом. При крупном системном шрифте две панели появляются при большей ширине. Экран можно поворачивать и изменять размер окна в режиме разделённого экрана.
 

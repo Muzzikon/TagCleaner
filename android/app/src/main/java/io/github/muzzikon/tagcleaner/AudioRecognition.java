@@ -168,7 +168,7 @@ final class AudioRecognition {
         var matches = data.optJSONArray("matches");
         JSONObject track = data.optJSONObject("track");
         if (matches == null || matches.length() == 0 || track == null) return null;
-        String artist = track.optString("subtitle").trim(), title = track.optString("title").trim();
+        String artist = LibraryText.credit(track.optString("subtitle").trim()), title = track.optString("title").trim();
         if (artist.isEmpty() || title.isEmpty()) return null;
         String id = track.optString("key").trim();
         if (id.isEmpty()) id = (artist + "\n" + title).toLowerCase(Locale.ROOT);

@@ -68,6 +68,21 @@ final class ReleaseCatalog {
     private record CoverLinks(Edition edition, String[] addresses) {}
 
     private final File cache;
+    private volatile HttpURLConnection active;
+    private volatile boolean stopped;
+
+    boolean stopped() { return stopped; }
+
+    void stop() {
+        stopped = true;
+        HttpURLConnection connection = active;
+        if (connection != null) new Thread(connection::disconnect, "Catalog disconnect").start();
+    }
+
+    ReleaseCatalog newSearch() {
+        return new ReleaseCatalog(cache);
+    }
+
     private long lastBrainzRequest = -1000;
 
     ReleaseCatalog(File cache) { this.cache = cache; }
@@ -144,6 +159,16 @@ final class ReleaseCatalog {
         JSONObject data = json(APPLE + "search?media=music&entity=song&country=US&limit=60&term=" + encode(term));
         var found = new LinkedHashMap<String, CoverLinks>();
         collectAppleTracks(query, data, found);
+        if (found.isEmpty() && !cancelled.getAsBoolean() && query.artist().matches("(?i)slugz|snails|ewun|kill the noise")) {
+            String alias = switch (key(query.artist())) {
+                case "slugz" -> "SNAILS";
+                case "snails" -> "SLUGZ";
+                case "ewun" -> "Kill the Noise";
+                default -> "Ewun";
+            };
+            collectAppleTracks(query, json(APPLE + "search?media=music&entity=song&country=US&limit=60&term="
+                    + encode(alias + " " + query.title())), found);
+        }
         if (found.isEmpty() && !cancelled.getAsBoolean()) {
             String primary = ARTIST_JOIN.split(lookupArtist(query))[0].trim();
             JSONObject artists = json(APPLE + "search?media=music&entity=musicArtist&attribute=artistTerm&country=US&limit=20&term="
@@ -173,7 +198,7 @@ final class ReleaseCatalog {
                     || !STORE_ID.matcher(song).matches() || !matches(query, title, artist) || !editionMatches(query, name)) continue;
             // Apple song dates can refer to an older single. Resolve the collection when selected.
             var edition = new Edition(Provider.APPLE, id, song, name, "", "US", "",
-                    title, artist, track.optLong("trackTimeMillis"), "", true);
+                    title, LibraryText.credit(artist), track.optLong("trackTimeMillis"), "", true);
             found.putIfAbsent(id + "/" + song, new CoverLinks(edition, appleArtwork(track)));
         }
     }
@@ -244,9 +269,9 @@ final class ReleaseCatalog {
                                  String date, String track, String disc, String barcode) {
         var fields = new LinkedHashMap<String, String>();
         fields.put("title", title);
-        fields.put("artist", artist);
+        fields.put("artist", LibraryText.credit(artist));
         fields.put("album", album);
-        fields.put("albumartist", albumArtist);
+        fields.put("albumartist", LibraryText.credit(albumArtist));
         fields.put("date", date);
         fields.put("tracknumber", track);
         fields.put("discnumber", disc);
@@ -495,9 +520,14 @@ final class ReleaseCatalog {
 
     private static Set<String> artistKeys(String artists) {
         var keys = new LinkedHashSet<String>();
-        for (String name : ARTIST_JOIN.split(artists)) {
+        for (String name : ARTIST_JOIN.split(LibraryText.credit(artists)
+                .replaceAll("(?i)\\bDodge\\s*&\\s*Fuski\\b", "DodgeFuski"))) {
             String normalized = key(name);
-            if (!normalized.isEmpty()) keys.add(normalized);
+            if (!normalized.isEmpty()) keys.add(switch (normalized) {
+                case "snails" -> "slugz";
+                case "ewun" -> "kill the noise";
+                default -> normalized;
+            });
         }
         return keys;
     }
@@ -505,7 +535,7 @@ final class ReleaseCatalog {
     private static boolean sameArtists(String expected, String actual) {
         if (key(expected).equals(key(actual))) return true;
         Set<String> names = artistKeys(expected);
-        return names.size() > 1 && names.equals(artistKeys(actual));
+        return !names.isEmpty() && names.equals(artistKeys(actual));
     }
 
     private static String lookupArtist(Query query) { return withoutRemixer(query.artist(), remixer(query.title())); }
@@ -539,7 +569,7 @@ final class ReleaseCatalog {
     }
 
     private static boolean editionMatches(Query query, String name) {
-        return !name.isEmpty() && (query.edition().isEmpty() || key(name).contains(key(query.edition())));
+        return !name.isEmpty() && (query.edition().isEmpty() || LibraryText.contains(LibraryText.key(name), LibraryText.key(query.edition()).split(" ")));
     }
 
     private static Comparator<Edition> priority(Query query) {
@@ -614,13 +644,13 @@ final class ReleaseCatalog {
         }
     }
 
-    private static JSONObject json(String address) throws Exception {
+    private JSONObject json(String address) throws Exception {
         byte[] bytes = fetch(address, JSON_LIMIT);
         if (bytes == null) throw new IOException("Каталог не вернул данные.");
         return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
     }
 
-    private static byte[] fetch(String address, int limit) throws IOException {
+    private byte[] fetch(String address, int limit) throws IOException {
         URL url = new URL(address);
         for (int redirect = 0; redirect <= 4; redirect++) {
             String host = url.getHost().toLowerCase(Locale.ROOT);
@@ -637,6 +667,8 @@ final class ReleaseCatalog {
             connection.setReadTimeout(6000);
             connection.setInstanceFollowRedirects(false);
             try {
+                active = connection;
+                if (stopped) throw new IOException("Поиск остановлен.");
                 int status = connection.getResponseCode();
                 if (status == 404) return null;
                 if (status >= 300 && status < 400) {
@@ -651,6 +683,7 @@ final class ReleaseCatalog {
                     throw new HttpStatus(status);
                 }
             } finally {
+                active = null;
                 connection.disconnect();
             }
         }

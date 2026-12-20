@@ -21,8 +21,8 @@ sys.path.insert(0, str(ROOT))
 PYTHON = str(ROOT / '.venv-audio' / 'Scripts' / 'python.exe') if getattr(sys, 'frozen', False) else sys.executable
 os.chdir(ROOT)
 TOKEN = secrets.token_urlsafe(32)
-UI_API_VERSION = 61
-UI_BUILD = '2026.12.19-desktop-audio-check'
+UI_API_VERSION = 62
+UI_BUILD = '2026.12.20-desktop-album-review'
 STATE = {'phase':'idle', 'message':'Выберите папку с музыкой', 'done':0, 'total':0,
          'files':[], 'results':[], 'roots':[], 'undo_delete':'', 'prompt':None, 'operations':[], 'log':[],
          'ui_api_version':UI_API_VERSION, 'ui_build':UI_BUILD}
@@ -30,7 +30,7 @@ LOCK = threading.RLock()
 COVER_ROW_CHANGES = deque(maxlen=64)
 PROCESS = None
 DELETE_PLAN = None
-STOP_GRACE_SECONDS = 15
+STOP_GRACE_SECONDS = 2
 PREVIEW_TIMEOUT = 45
 PREVIEW_LIMIT = 32 * 1024 * 1024
 PREVIEW_LOCK = threading.Lock()
@@ -268,7 +268,7 @@ def observe(process, preserve_visible=False):
                                  outcome_revision=STATE.get('outcome_revision',0)+1)
                 elif kind in ('release_search_ready','releases_found'):
                     job=STATE.get('release_search_jobs',{}).get(e['path'])
-                    if job and job['id']==e['request_id']:
+                    if job and job['id']==e['request_id'] and job['status']!='done':
                         if kind=='release_search_ready':
                             job['status']='waiting'
                         else:
@@ -734,6 +734,8 @@ def result_row(item):
     row['audit'] = item.get('_ui_audit') if STATE.get('audit_summary') is not None else None
     row['manual_draft'] = bool(item.get('_ui_draft'))
     row['draft_matches_file'] = draft_matches_current(item)
+    for field in ('album', 'albumartist'):
+        row[field] = item.get(field)
     row['draft_values'] = (item.get('_ui_draft') or {}).get('values')
     row['draft_warning'] = item.get('_ui_draft_warning')
     row['written'] = bool(item.get('_ui_written'))
@@ -1104,6 +1106,13 @@ class Handler(BaseHTTPRequestHandler):
                         STATE.update(phase='error',worker_synced=False,
                             cover_running=False,action_error=message,message=message,error_revision=STATE.get('error_revision',0)+1)
                         raise
+                elif action=='release_cancel':
+                    job = STATE.get('release_search_jobs', {}).get(data.get('path'))
+                    if phase == 'ready' and job and job['id'] == data.get('request_id') and job['status'] in ('searching', 'waiting'):
+                        send({'action': action, 'request_id': job['id']})
+                        job.update(status='done', error='Поиск остановлен.')
+                    self.respond({'ok': True})
+                    return
                 elif action=='release_search':
                     if phase!='ready':raise ValueError('Дождитесь окончания текущей операции.')
                     if data.get('revision')!=STATE.get('results_revision',0):raise ValueError('Список изменился; откройте редактор заново.')

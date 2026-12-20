@@ -24,7 +24,12 @@ def artist_credit(value):
         right = not after.strip(' )]’”') or re.match(
             r"(?i)\s*(?:[,;&)\]]|\b(?:feat\.?|ft\.?|featuring|with|vs\.?|x|and|remix|edit|flip|bootleg|rework|reboot)\b|['’]s\b)", after)
         return "Hi I'm Ghost" if left and right else match[0]
-    return _GHOST.sub(replace, text)
+    text = _GHOST.sub(replace, text)
+    # Some catalogues credit the same act under both project names.
+    join = r"\s*(?:[,;&]|\bx\b)\s*"
+    pair = rf"(?:SLUGZ{join}SNAILS|SNAILS{join}SLUGZ)"
+    text = re.sub(rf"(?i)(^|{join}){pair}(?=$|{join})", r"\1SLUGZ", text)
+    return re.sub(r"(?i)(?<!\w)Hi I'm Ghost(?:\s*(?:[,;&]|\bx\b)\s*Hi I'm Ghost\b)+", "Hi I'm Ghost", text)
 
 
 def title_credit(value):

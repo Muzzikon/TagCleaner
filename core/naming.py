@@ -404,6 +404,15 @@ def split_credit_entities(value, references=None):
     ambiguous ``and``/comma joins before splitting.
     """
     text = canonical_artist_credit(value, references=references)
+    if re.search(r'(?i)(?<!\w)Dodge & Fuski(?!\w)', text):
+        parts = re.split(r'(?i)(?<!\w)(Dodge & Fuski)(?!\w)', text)
+        names = []
+        for index, part in enumerate(parts):
+            if index % 2:
+                names.append(part)
+            else:
+                names.extend(split_credit_entities(part.strip(' ,;&')))
+        return names
     if not text:
         return []
 

@@ -27,13 +27,14 @@ def same_track(artist,title,other_artist,other_title,*,known_entities=()):
 def apple_context(row,album,country='US'):
     """Keep release facts from the collection and track facts from its song."""
     raw=row.get('raw') or {};name=album.get('collectionName') or row.get('album','')
+    from core.verified_spellings import artist_credit
     aa=album.get('artistName') or '';discs=raw.get('discCount')
     return {'source':'itunes','source_url':raw.get('collectionViewUrl') or row.get('url'),
         'release_id':'itunes:'+str(row['collection_id']),'track_id':str(row.get('track_id','')),
         'title':name,'primary_type':'Single' if re.search(r'\s[-–—]\sSingle$',name,re.I) else 'EP' if re.search(r'\s[-–—]\sEP$|\sEP$',name,re.I) else '',
         'secondary_types':['Compilation'] if aa.casefold() in ('various artists','various') else [],
         'date':str(album.get('releaseDate') or '')[:10],
-        'album_artist_credit':aa,'track_title':row.get('title',''),'track_artist_credit':row.get('artist',''),
+        'album_artist_credit':artist_credit(aa),'track_title':row.get('title',''),'track_artist_credit':artist_credit(row.get('artist','')),
         'track_number':str(row.get('track_number') or ''),
         'track_total':row.get('track_count') if discs==1 else None,
         'disc_number':raw.get('discNumber'),'disc_total':discs,'country':country,
@@ -91,7 +92,8 @@ def edition_matches_query(context,query):
     query_key=normalize_text(query)
     if not query_key:return False
     titles=[context.get('title') or '',*(context.get('search_aliases') or [])]
-    if any(query_key in normalize_text(title) for title in titles):return True
+    words = re.findall(r"[^\W_]+", query_key)
+    if words and any(all(word in normalize_text(title) for word in words) for title in titles):return True
     # The catalogue may call a one-track single simply "Song" while the
     # store and the user's query also name its exact version.
     artist=context.get('track_artist_credit') or ''
@@ -118,6 +120,10 @@ def discover(data,artist,title,album_query='',source_url='',progress=None):
     queries = [(artist, title)]
     if recognized and recognized != {'artist':artist, 'title':title}:
         queries.insert(0, (recognized['artist'], recognized['title']))
+    alias = {'slugz': 'SNAILS', 'snails': 'SLUGZ',
+             'ewun': 'Kill the Noise', 'kill the noise': 'Ewun'}.get(artist.casefold())
+    if alias:
+        queries.append((alias, title))
     queries += [(c['track_artist_credit'],title) for c in verified if c.get('track_artist_credit')]
     queries = list(dict.fromkeys(queries))[:3 if len(queries)>1 and recognized else 2]
     def stage(message):
@@ -147,6 +153,7 @@ def discover(data,artist,title,album_query='',source_url='',progress=None):
     recording_ids=[]
     if mb.get('id') and compatible(canonical_artist_credit_from_items(mb_artist),mb.get('title','')):
         recording_ids.append(mb['id'])
+    stage('Проверяем идентификаторы записи')
     if not recording_ids:
         try:
             recording_ids.extend(_audio_recording_ids(data,compatible))
@@ -156,6 +163,7 @@ def discover(data,artist,title,album_query='',source_url='',progress=None):
         try:
             stage('Ищем запись в MusicBrainz по текущим исполнителю и названию')
             for search_artist, search_title in queries:
+                stage('Запрос MusicBrainz')
                 rows=search_musicbrainz(search_artist,search_title,refresh=True)
                 recording_ids=list(dict.fromkeys(r['recording_id'] for r in rows if r.get('recording_id')
                     and compatible(r.get('artist',''),r.get('title',''))))[:3]
@@ -182,6 +190,7 @@ def discover(data,artist,title,album_query='',source_url='',progress=None):
     try:
         stage('Ищем издания в Apple Music / iTunes')
         for search_artist, search_title in queries:
+            stage('Запрос Apple Music')
             rows=search_itunes(search_artist,search_title,refresh=True)
             rows=[r for r in rows if compatible(r.get('artist',''),r.get('title',''))]
             if rows:break
@@ -189,6 +198,7 @@ def discover(data,artist,title,album_query='',source_url='',progress=None):
         if len(ids)>25:warnings.append('Найдено больше 25 изданий; уточните название альбома или сборника для остальных вариантов.')
         albums={}
         if ids:
+            stage('Проверяем альбомы Apple Music')
             payload=_request_json('https://itunes.apple.com/lookup',{'id':','.join(ids[:25]),'country':'US'},'itunes')
             albums={str(a.get('collectionId')):a for a in payload.get('results',[]) if a.get('wrapperType')=='collection'}
         for r in rows:

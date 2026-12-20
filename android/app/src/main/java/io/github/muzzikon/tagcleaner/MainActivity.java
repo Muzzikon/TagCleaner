@@ -184,6 +184,7 @@ public final class MainActivity extends Activity {
         if (backRegistered && Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
+        if (!isChangingConfigurations() && state != null) state.close();
         super.onDestroy();
     }
 
@@ -721,12 +722,11 @@ public final class MainActivity extends Activity {
     private void updateStorageAccess() {
         boolean available = Build.VERSION.SDK_INT >= 30 && state.orderPreview == null
                 && state.selectedRows.isEmpty() && (split || !state.showDetail);
-        storageAccess.setVisibility(available ? View.VISIBLE : View.GONE);
-        if (!available) return;
-        boolean allowed = DocumentTimes.hasFullAccess();
-        storageAccess.setText(allowed ? "Доступ ✓" : compact ? "Доступ" : "Доступ к файлам");
-        storageAccess.setContentDescription(allowed ? "Доступ к файлам включён. Открыть настройки"
-                : "Доступ к файлам. Открыть настройки");
+        boolean needed = available && !DocumentTimes.hasFullAccess();
+        storageAccess.setVisibility(needed ? View.VISIBLE : View.GONE);
+        if (!needed) return;
+        storageAccess.setText(compact ? "Доступ" : "Доступ к файлам");
+        storageAccess.setContentDescription("Доступ к файлам. Открыть настройки");
         storageAccess.setEnabled(!state.busy);
     }
 
@@ -768,7 +768,8 @@ public final class MainActivity extends Activity {
 
     private void updateFilterLabel() {
         section.setContentDescription("Фильтр. " + Workspace.FILTERS[state.filter]);
-        section.setText(compact || state.filter == 0 ? "Фильтр" : Workspace.FILTERS[state.filter]);
+        queryField.setHint(state.filter == Workspace.ARTISTS ? "Имя исполнителя" : "Поиск треков");
+        section.setText(state.filter == 0 ? "Фильтр" : compact ? "Фильтр •" : Workspace.FILTERS[state.filter]);
     }
 
     private void stateMessage() {
@@ -840,20 +841,18 @@ public final class MainActivity extends Activity {
     }
 
     private void showTags(Workspace.Detail data) {
-        action("Распознать по звуку", false, () -> state.recognizeAudio(Collections.singletonList(data.row())));
         Workspace.RecognitionCheck check = state.audioChecks.get(data.row());
-        if (check != null) action("Результат распознавания", false, () -> showRecognition(check));
-        action("Выбрать релиз", false, () -> searchCatalog(false));
-        if (!state.releases.isEmpty()) {
-            action("Найденные релизы · " + state.releases.size(), false, this::showReleaseOptions);
-        }
+        if (check == null) action("Распознать по звуку", false, () -> state.recognizeAudio(Collections.singletonList(data.row())));
+        else action("Результат распознавания", false, () -> showRecognition(check));
+        if (state.releases.isEmpty()) action("Найти релиз", false, () -> searchCatalog(false));
+        else action("Выбрать релиз · " + state.releases.size(), false, this::showReleaseOptions);
         if (state.chosenEdition != null) {
             add(detailContent, label(state.chosenEdition.name() + " · " + state.chosenEdition.provider().label,
                     14, R.color.accent, false), 0, 10, 0);
         }
         addTagGroup("Трек и участники", 0, 1, 7);
         addTagGroup("Альбом и нумерация", 2, 3, 4, 5, 6);
-        action("Очистить и оформить теги", false, state::clean);
+        action("Исправить оформление тегов", false, state::clean);
         action("Заполнить из имени файла", false, this::fillFromFilename);
         action("Переименовать файл по тегам", false, () -> {
             if (hasTagChanges()) {
@@ -898,7 +897,7 @@ public final class MainActivity extends Activity {
 
     private void showBackupAction(Workspace.Detail data) {
         if (data.backup() && data.row().track.writable()) {
-            action("Восстановить оригинал", false, () -> confirm("Восстановить оригинал?",
+            action("Вернуть теги и обложку из копии", false, () -> confirm("Восстановить трек из копии?",
                     "Последняя резервная копия заменит текущие теги и обложку с сохранением времени изменения файла.",
                     "Восстановить", () -> { player.release(); state.restore(); }));
         }
@@ -966,6 +965,10 @@ public final class MainActivity extends Activity {
                     render();
                     state.setMessage("Выберите другой трек и откройте «Сравнить звучание» в меню.");
                 }).create();
+        add(content, button("Распознать ещё раз", false, () -> {
+            dialog.dismiss();
+            state.recognizeAudio(Collections.singletonList(check.row()));
+        }), 0, 8, 0);
         if (result != null) for (AudioRecognition.Candidate candidate : result.candidates()) {
             var card = column();
             card.setPadding(dp(12), dp(12), dp(12), dp(12));
@@ -1045,13 +1048,11 @@ public final class MainActivity extends Activity {
         if (data.tags().hasCover() && (embedded == null || embedded.bitmap() == null)) {
             add(currentCover, label("Не удалось отобразить изображение", 13, R.color.muted, false), 5, 0, 0);
         }
-        action("Найти обложки по релизам", true, () -> searchCatalog(true));
+        if (state.candidates.isEmpty()) action("Найти обложки", true, () -> searchCatalog(true));
+        else action("Выбрать обложку · " + state.candidates.size(), true, this::showCoverOptions);
         action("Выбрать изображение", false, this::chooseImageSource);
         if (state.chosenEdition != null) {
             action("Обложка выбранного релиза", false, () -> openEditionCover(state.chosenEdition));
-        }
-        if (!state.candidates.isEmpty()) {
-            action("Найденные обложки · " + state.candidates.size(), false, this::showCoverOptions);
         }
         if (state.queued != null) {
             LinearLayout pendingCover = artworkCard(R.color.highlight);
@@ -1069,7 +1070,6 @@ public final class MainActivity extends Activity {
             }
             detailAction(pendingCover, "Убрать из очереди", false, () -> state.removeQueue(data.row()));
         }
-        showBackupAction(data);
     }
 
     private LinearLayout artworkCard(int background) {
@@ -1137,7 +1137,8 @@ public final class MainActivity extends Activity {
         if (state.detail == null || state.releases.isEmpty()) return;
         var choices = column();
         var dialog = new AlertDialog.Builder(this).setTitle("Выберите релиз")
-                .setView(editionScroll(choices)).setNegativeButton("Закрыть", null).create();
+                .setView(editionScroll(choices)).setNegativeButton("Закрыть", null)
+                .setNeutralButton("Новый поиск", (window, which) -> searchCatalog(false)).create();
         for (ReleaseCatalog.Edition edition : state.releases) {
             var card = line();
             card.setPadding(dp(14), dp(12), dp(14), dp(12));
@@ -1153,6 +1154,8 @@ public final class MainActivity extends Activity {
             if (!duration.isEmpty()) source.addView(label(duration, 12, R.color.muted, true));
             add(info, source, 0, 4, 0);
             add(info, label(edition.name(), 17, R.color.text, true), 0, 0, 0);
+            if (!edition.artist().isEmpty())
+                add(info, label(LibraryText.credit(edition.artist()), 14, R.color.text, false), 3, 0, 0);
             String track = edition.trackTitle();
             if (!track.isEmpty() && !track.equalsIgnoreCase(edition.name())) {
                 add(info, label("Трек · " + track, 13, R.color.muted, false), 5, 0, 0);
@@ -1166,7 +1169,7 @@ public final class MainActivity extends Activity {
             arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             card.addView(arrow, new LinearLayout.LayoutParams(dp(26), WRAP));
             card.setFocusable(true);
-            String description = edition.name() + ". " + edition.provider().label;
+            String description = edition.name() + ". " + edition.artist() + ". " + edition.provider().label;
             if (!track.isEmpty() && !track.equalsIgnoreCase(edition.name())) description += ". Трек " + track;
             if (!metadata.isEmpty()) description += ". " + metadata;
             if (!duration.isEmpty()) description += ". " + duration;
@@ -1262,7 +1265,8 @@ public final class MainActivity extends Activity {
         if (state.detail == null || state.candidates.isEmpty()) return;
         var choices = column();
         var dialog = new AlertDialog.Builder(this).setTitle("Выберите обложку")
-                .setView(editionScroll(choices)).setNegativeButton("Закрыть", null).create();
+                .setView(editionScroll(choices)).setNegativeButton("Закрыть", null)
+                .setNeutralButton("Новый поиск", (window, which) -> searchCatalog(true)).create();
         for (ReleaseCatalog.Cover candidate : state.candidates) {
             ReleaseCatalog.Edition edition = candidate.edition();
             var row = line();
@@ -1436,6 +1440,78 @@ public final class MainActivity extends Activity {
                 }).setNegativeButton("Отмена", null).show();
     }
 
+    private void chooseAlbum() {
+        var groups = state.albumGroups();
+        if (groups.isEmpty()) {
+            state.setMessage("Разных названий одного альбома не найдено.");
+            return;
+        }
+        var albums = new ArrayList<>(groups.keySet());
+        var choices = new ArrayList<AlbumOption>();
+        for (var album : albums) {
+            choices.add(new AlbumOption(album.name(), album.artist(), "Треков · " + groups.get(album).size()));
+        }
+        new AlertDialog.Builder(this).setTitle("Названия альбомов")
+                .setAdapter(new AlbumAdapter(choices), (dialog, index) -> {
+                    var album = albums.get(index);
+                    chooseAlbumName(album, groups.get(album));
+                }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private record AlbumOption(String title, String subtitle, String count) {}
+
+    private final class AlbumAdapter extends BaseAdapter {
+        private final List<AlbumOption> choices;
+
+        AlbumAdapter(List<AlbumOption> choices) { this.choices = choices; }
+        public int getCount() { return choices.size(); }
+        public AlbumOption getItem(int position) { return choices.get(position); }
+        public long getItemId(int position) { return position; }
+
+        public View getView(int position, View recycled, ViewGroup parent) {
+            LinearLayout container;
+            if (recycled instanceof LinearLayout existing) {
+                container = existing;
+            } else {
+                container = column();
+                var card = column();
+                card.setPadding(dp(14), dp(12), dp(14), dp(12));
+                card.setBackground(shape(R.color.background, R.color.separator, 12));
+                add(card, label("", 16, R.color.text, true), 0, 4, 0);
+                add(card, label("", 14, R.color.muted, false), 0, 0, 0);
+                add(card, label("", 13, R.color.accent, true), 4, 0, 0);
+                add(container, card, 4, 4, 16);
+            }
+            var choice = getItem(position);
+            var card = (LinearLayout) container.getChildAt(0);
+            ((TextView) card.getChildAt(0)).setText(choice.title());
+            var caption = (TextView) card.getChildAt(1);
+            caption.setText(choice.subtitle());
+            caption.setVisibility(choice.subtitle().isEmpty() ? View.GONE : View.VISIBLE);
+            ((TextView) card.getChildAt(2)).setText(choice.count());
+            return container;
+        }
+    }
+
+    private void chooseAlbumName(Workspace.Album album, List<Workspace.Row> group) {
+        var counts = new java.util.LinkedHashMap<String, Integer>();
+        for (var row : group) counts.merge(row.tags.fields().optString("album"), 1, Integer::sum);
+        counts.putIfAbsent(album.name(), 0);
+        counts.putIfAbsent(album.name() + " - EP", 0);
+        counts.putIfAbsent(album.name() + " - Single", 0);
+        var choices = new ArrayList<AlbumOption>();
+        counts.forEach((name, count) -> choices.add(new AlbumOption(name, "",
+                count == 0 ? "Новый вариант" : "Уже так названо · " + count + " из " + group.size())));
+        new AlertDialog.Builder(this).setTitle("Название для всего альбома")
+                .setAdapter(new AlbumAdapter(choices), (dialog, index) -> {
+                    String name = choices.get(index).title();
+                    int count = group.size() - counts.get(name);
+                    confirm("Изменить название альбома?", album.artist() + " — " + name
+                                    + "\nТреков к записи · " + count + "\nДата изменения файлов сохранится.",
+                            "Применить", () -> confirmDiscard(() -> state.renameAlbum(group, name)));
+                }).setNegativeButton("Назад", (dialog, which) -> chooseAlbum()).show();
+    }
+
     private void openMenu() {
         if (!state.selectedRows.isEmpty()) {
             openSelectionMenu();
@@ -1447,9 +1523,12 @@ public final class MainActivity extends Activity {
         entries.add(0, FILES, 1, "Выбрать файлы");
         if (state.folder != null || !state.pickedFiles.isEmpty()) entries.add(0, 5, 2, "Пересканировать библиотеку");
         if (state.queueSize() > 0) entries.add(0, 6, 3, "Вшить обложки из очереди");
+        if (!state.busy && state.rows.size() > 1 && state.orderPreview == null)
+            entries.add(0, 11, 3, "Сверить названия альбомов");
         entries.add(0, 7, 4, "Резервные копии");
         if (Build.VERSION.SDK_INT >= 30) {
-            entries.add(0, 8, 5, "Доступ ко всем файлам");
+            if (storageAccess.getVisibility() != View.VISIBLE)
+                entries.add(0, 8, 5, DocumentTimes.hasFullAccess() ? "Доступ к файлам включён" : "Доступ к файлам");
         }
         entries.add(0, 9, 6, "Тема оформления");
         if (state.detail != null && (state.showDetail || split)) {
@@ -1464,6 +1543,7 @@ public final class MainActivity extends Activity {
                 case 8 -> openStorageSettings(null);
                 case 9 -> showThemeOptions();
                 case 10 -> confirmDiscard(state::refreshTrack);
+                case 11 -> chooseAlbum();
                 default -> { return false; }
             }
             return true;

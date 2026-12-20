@@ -103,8 +103,10 @@ def split_artists(value, *, known_entities=()):
 
     # AcoustID supplies artist entities. Protect a known atomic project such
     # as "Dodge & Fuski" before splitting a flat filename collaboration.
+    from core.verified_spellings import artist_credit
+    value = artist_credit(value)
     protected = {}
-    names = sorted(set(known_entities), key=lambda name: (-len(name), name.casefold(), name))
+    names = sorted(set(known_entities) | {"Dodge & Fuski"}, key=lambda name: (-len(name), name.casefold(), name))
     marker_prefix = 'TagCleanerAtomicArtist'
     while marker_prefix.casefold() in value.casefold() or any(marker_prefix.casefold() in name.casefold() for name in names):
         marker_prefix += '_'
