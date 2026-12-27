@@ -181,24 +181,8 @@ def group_release_contexts(
     contexts,
 ):
     """
-    Группирует конкретные MusicBrainz Release
-    по фактическому результату тегирования.
-
-    Например два разных release_id могут
-    приводить к совершенно одинаковым:
-
-    Album
-    Album Artist
-    Date
-    Track
-    Disc
-    Track Title
-
-    Для тегов это один вариант.
-
-    Но сами concrete release_id сохраняются
-    внутри equivalent_releases — они ещё
-    пригодятся для обложек и provenance.
+    Группирует повторы одного издания, сохраняя различия между
+    выпусками даже при совпадении позиции и даты одного трека.
     """
 
     result = []

@@ -1,15 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Place explicit featured credits in Title without guessing collaborator roles."""
 import re
-from core.naming import split_feature_credit,ensure_feature_credit_in_title
+from core.naming import split_feature_credit,ensure_feature_credit_in_title,_GROUP
 
-def credit_values(artist,title):
+def credit_values(artist,title,*,allow_with=False):
     primary,role,guest=split_feature_credit(artist)
     result_artist=artist;result_title=title
-    if primary and guest and role=='feat.':
+    if primary and guest and (role=='feat.' or (allow_with and role=='with')):
         # Do not overwrite a different, already explicit title guest.
-        existing=re.search(r'(?:[\[(]\s*|\s)(?:feat\.?|ft\.?|featuring)\s+([^\])]+)',title,re.I)
+        existing=re.search(r'(?:[\[(]\s*|\s)(?:feat\.?|ft\.?|featuring|with)\s+([^\])]+)',title,re.I)
         if not existing or existing[1].strip().casefold()==guest.casefold():
-            result_artist=primary;result_title=ensure_feature_credit_in_title(title,'feat.',guest)
+            result_artist=primary;result_title=ensure_feature_credit_in_title(title,role,guest)
     match=re.search(r'(?:[\[(]\s*|\s)(?:feat\.?|ft\.?|featuring)\s+([^\])]+)',result_title,re.I)
     if match:
         guest=match[1].strip()
@@ -17,7 +18,10 @@ def credit_values(artist,title):
         # split a band name at &, or guess that an ordinary coauthor is a guest.
         sep=r'\s+(?:&|x|×)\s+|\s*;\s*|,\s+'
         pattern=re.compile(r'(^|'+sep+r')'+re.escape(guest)+r'(?=$|'+sep+r')',re.I)
-        m=pattern.search(result_artist)
+        protected = [group.span() for group in _GROUP.finditer(result_artist)]
+        m=next((found for found in pattern.finditer(result_artist)
+                if not any(a < found.start(0)+len(found[1]) < b or a < found.end() < b
+                           for a,b in protected)), None)
         if m:
             before=result_artist[:m.start()];after=result_artist[m.end():]
             candidate=(before+after if before else re.sub(r'^(?:'+sep+r')','',after)).strip()

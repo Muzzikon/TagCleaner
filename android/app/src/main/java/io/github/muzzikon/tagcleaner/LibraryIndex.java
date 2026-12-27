@@ -26,7 +26,7 @@ final class LibraryIndex {
     List<Entry> read(String source) {
         try {
             JSONObject data = new JSONObject(new String(file.readFully(), StandardCharsets.UTF_8));
-            if (data.optInt("version") != 1 || !source.equals(data.getString("source"))) return null;
+            if (data.optInt("version") != 3 || !source.equals(data.getString("source"))) return null;
             JSONArray entries = data.getJSONArray("tracks");
             var result = new ArrayList<Entry>(entries.length());
             for (int i = 0; i < entries.length(); i++) {
@@ -63,7 +63,7 @@ final class LibraryIndex {
                 }
                 tracks.put(data);
             }
-            byte[] bytes = new JSONObject().put("version", 1).put("source", source).put("tracks", tracks)
+            byte[] bytes = new JSONObject().put("version", 3).put("source", source).put("tracks", tracks)
                     .toString().getBytes(StandardCharsets.UTF_8);
             stream = file.startWrite();
             stream.write(bytes);

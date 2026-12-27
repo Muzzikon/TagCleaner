@@ -3,11 +3,19 @@
 TagCleaner помогает привести в порядок музыкальную библиотеку. Можно править теги, подбирать обложки из каталогов и вшивать выбранные изображения в несколько треков за один раз.
 
 [![Скачать TagCleaner для Windows](https://img.shields.io/badge/Скачать-TagCleaner%20для%20Windows%20x64-ef965e?style=for-the-badge)](https://github.com/Muzzikon/TagCleaner/releases/latest/download/TagCleaner-Windows-x64.zip)
-[![Скачать TagCleaner для Android](https://img.shields.io/badge/Скачать-TagCleaner%20для%20Android-3ddc84?style=for-the-badge)](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.7.0/TagCleaner-Android-1.7.0.apk)
+[![Скачать TagCleaner для Android](https://img.shields.io/badge/Скачать-TagCleaner%20для%20Android-3ddc84?style=for-the-badge)](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.13.0/TagCleaner-Android-1.13.0.apk)
 
-**[ZIP для Windows x64](https://github.com/Muzzikon/TagCleaner/releases/latest/download/TagCleaner-Windows-x64.zip)** · **[APK для Android](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.7.0/TagCleaner-Android-1.7.0.apk)** · [Все релизы](https://github.com/Muzzikon/TagCleaner/releases) · [Сообщить о проблеме](https://github.com/Muzzikon/TagCleaner/issues/new)
+**[ZIP для Windows x64](https://github.com/Muzzikon/TagCleaner/releases/latest/download/TagCleaner-Windows-x64.zip)** · **[APK для Android](https://github.com/Muzzikon/TagCleaner/releases/download/android-v1.13.0/TagCleaner-Android-1.13.0.apk)** · [Все релизы](https://github.com/Muzzikon/TagCleaner/releases) · [Сообщить о проблеме](https://github.com/Muzzikon/TagCleaner/issues/new)
 
 [Руководство для Windows](docs/guide.md) · [Руководство для Android](android/README.md) · [Как работает TagCleaner](docs/architecture.md)
+
+## Текущие версии
+
+Windows 2026.12.27 и Android 1.13.0 описаны в [истории изменений](CHANGELOG.md).
+
+## Обновление Windows
+
+Закройте приложение после завершения операций. Сделайте копию папки TagCleaner. Распакуйте содержимое папки TagCleaner из ZIP поверх прежней установки с заменой файлов программы. Оставьте папки config, backups, cache, reports, ui_runtime и .venv-audio на месте. Запустите TagCleaner.cmd. При первой установке потребуется интернет.
 
 ## Первый запуск на Windows
 
@@ -22,7 +30,7 @@ TagCleaner помогает привести в порядок музыкаль�
 - **Теги.** Нажмите **«Начать сканирование»**, проверьте предложения и откройте **«Посмотреть изменения»** перед записью. Можно править теги вручную.
 - **Звучание.** Выделите сомнительные треки и нажмите **«Распознать по звуку»** для свежей проверки. **«Сравнить звучание»** проверяет совпадение выбранных аудиозаписей локально.
 - **Обложки.** Выберите трек, найдите варианты или добавьте свою картинку и нажмите **«В очередь»**. В разделе **«Очередь обложек»** отметьте нужные треки и нажмите **«Вшить выбранные»**. Неудачные записи можно повторить.
-- **Резервные копии.** Перед записью приложение сохраняет оригинал. Копии доступны из меню **«Резервные копии»** и в папке `backups`.
+- **Резервные копии.** Перед записью приложение сохраняет оригинал. Копии доступны через **«Ещё» → «Резервные копии»** и в папке `backups`.
 
 TagCleaner сохраняет время изменения аудиофайла при редактировании тегов, вшивании обложек, переименовании и переносе. Порядок при сортировке файлов по времени изменения сохраняется.
 

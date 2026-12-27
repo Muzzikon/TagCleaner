@@ -97,6 +97,9 @@ def _bootstrap():
 
 
 def same_artist(left, right):
+    from core.artist_history import separate_projects
+    if separate_projects(left, right):
+        return False
     _bootstrap()
     with _lock:
         a, b = _names.get(_key(left), set()), _names.get(_key(right), set())

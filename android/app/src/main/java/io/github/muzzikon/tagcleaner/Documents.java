@@ -42,15 +42,32 @@ final class Documents {
     static final int COVER_PREVIEW_EDGE = 2048;
     private static final String AUDIO_EXTENSIONS = "|mp3|flac|m4a|mp4|ogg|opus|wav|aiff|aif|";
     private static final String[] FILE_COLUMNS = {
-            Document.COLUMN_DISPLAY_NAME, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS
+            Document.COLUMN_DISPLAY_NAME, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS, Document.COLUMN_SIZE
     };
     private static final String[] TREE_COLUMNS = {
             Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
-            Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS
+            Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS, Document.COLUMN_SIZE
     };
     private static final String[] CHILD_NAMES = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME};
 
-    record Track(Uri uri, String name, long modified, boolean writable) {}
+    record Track(Uri uri, String name, long modified, boolean writable, long size) {
+        Track(Uri uri, String name, long modified, boolean writable) {
+            this(uri, name, modified, writable, -1);
+        }
+
+        boolean matchesCache(LibraryIndex.Entry cached) {
+            Track old = cached.track();
+            if (!uri.equals(old.uri()) || !name.equals(old.name()) || modified != old.modified()
+                    || writable != old.writable() || cached.tags() == null) return false;
+            if (size < 0) return true;
+            // Use the size actually read after the last edit, including older index files.
+            try {
+                return size == new JSONArray(cached.tags().signature()).getLong(2);
+            } catch (org.json.JSONException invalid) {
+                return false;
+            }
+        }
+    }
     record Tags(JSONObject fields, double duration, boolean hasCover, String signature, long modified, EmbeddedCover coverImage) {}
     record EmbeddedCover(Bitmap bitmap, int width, int height, String digest) {}
     record Artwork(File file, String mime, int width, int height, String signature) {}
@@ -66,6 +83,17 @@ final class Documents {
     private final File artwork;
     private final File artworkPreview;
     private PyObject python;
+    private MediaRefresh refresh;
+
+    MediaRefresh beginRefresh(Runnable changed) {
+        return refresh = new MediaRefresh(context, changed);
+    }
+
+    void refreshMedia(Uri document, JSONObject tags) {
+        if (refresh == null) return;
+        if (localDateAccess(document) == null) refresh.unsupported();
+        else refresh.request(document, tags);
+    }
 
     Documents(Context context) {
         this.context = context;
@@ -114,7 +142,7 @@ final class Documents {
                         String name = cursor.getString(1);
                         if (supported(name)) {
                             tracks.add(track(DocumentsContract.buildDocumentUriUsingTree(tree, id),
-                                    name, cursor.getLong(3), cursor.getInt(4)));
+                                    name, cursor.getLong(3), cursor.getInt(4), size(cursor, 5)));
                         }
                     }
                 }
@@ -131,7 +159,7 @@ final class Documents {
             if (!seen.add(uri)) continue;
             try (Cursor cursor = resolver.query(uri, FILE_COLUMNS, null, null, null)) {
                 if (cursor != null && cursor.moveToFirst() && supported(cursor.getString(0))) {
-                    tracks.add(track(uri, cursor.getString(0), cursor.getLong(1), cursor.getInt(2)));
+                    tracks.add(track(uri, cursor.getString(0), cursor.getLong(1), cursor.getInt(2), size(cursor, 3)));
                 }
             } catch (SecurityException ignored) {
                 // A persisted grant can be revoked independently for each file.
@@ -146,8 +174,12 @@ final class Documents {
         return tracks;
     }
 
-    private static Track track(Uri uri, String name, long modified, int flags) {
-        return new Track(uri, name, modified, (flags & Document.FLAG_SUPPORTS_WRITE) != 0);
+    private static long size(Cursor cursor, int column) {
+        return cursor.getColumnCount() <= column || cursor.isNull(column) ? -1 : cursor.getLong(column);
+    }
+
+    private static Track track(Uri uri, String name, long modified, int flags, long size) {
+        return new Track(uri, name, modified, (flags & Document.FLAG_SUPPORTS_WRITE) != 0, size);
     }
 
     static boolean supported(String name) {
@@ -175,6 +207,7 @@ final class Documents {
                     } else if (image != null && image.length() != 0) {
                         cover = embeddedCover(image, digest);
                     }
+                    data.getJSONObject("tags").put("_coverSize",data.getJSONArray("cover_size"));
                     return new Tags(data.getJSONObject("tags"), data.getDouble("duration"),
                             data.getBoolean("cover"), data.getString("signature"), data.getLong("modified"), cover);
                 } catch (PyException error) {
@@ -189,6 +222,30 @@ final class Documents {
         } finally {
             if (image != null) image.delete();
         }
+    }
+
+    JSONObject positions(String provider, JSONObject album, String song, org.json.JSONArray tracks) throws Exception {
+        return new JSONObject(python().callAttr("edition_numbers", provider, album.toString(), song,
+                tracks == null ? "[]" : tracks.toString()).toString());
+    }
+
+    JSONObject reviewLibrary(org.json.JSONArray payload, boolean saved, org.json.JSONArray receipts) throws Exception {
+        File decisions = new File(context.getFilesDir(), "library-review.json");
+        return new JSONObject(python().callAttr("review_library", payload.toString(), decisions.getPath(),
+                saved, receipts.toString()).toString());
+    }
+
+    JSONObject releaseFields(JSONObject tags, String trackItems, String albumItems) throws Exception {
+        return new JSONObject(python().callAttr("release_fields", tags.toString(), trackItems, albumItems).toString());
+    }
+
+    JSONObject historyPreview(ReleaseCatalog.Edition edition, JSONObject selected) throws Exception {
+        return new JSONObject(python().callAttr("history_preview", edition.provider().name(), edition.id(),
+                edition.trackId(), selected.toString()).toString());
+    }
+
+    String reviewEdition(JSONObject local, JSONObject selected, boolean later, String types) throws Exception {
+        return python().callAttr("review_edition", local.toString(), selected.toString(), later, types).toString();
     }
 
     JSONObject clean(JSONObject fields) throws Exception {
@@ -224,6 +281,7 @@ final class Documents {
             String current = verifyRename(destination, expected);
             String warning = migrateBackup(track.uri(), renamed);
             persistRenamed(renamed);
+            refreshMedia(renamed, null);
             return new Rename(destination, current, warning);
         } catch (Exception failure) {
             String warning = "Переименование отменено. " + failure.getMessage();
@@ -237,6 +295,7 @@ final class Documents {
                 if (!track.name().equals(destination.name())) throw new IOException("Хранилище изменило имя при возврате.");
                 String current = verifyRename(destination, expected);
                 persistRenamed(restored);
+                refreshMedia(restored, null);
                 return new Rename(destination, current, warning);
             } catch (Exception rollback) {
                 persistRenamed(destination.uri());
@@ -249,7 +308,8 @@ final class Documents {
 
     private Track readTrack(Uri uri, String fallback, Track source) {
         try (Cursor cursor = resolver.query(uri, FILE_COLUMNS, null, null, null)) {
-            if (cursor != null && cursor.moveToFirst()) return track(uri, cursor.getString(0), cursor.getLong(1), cursor.getInt(2));
+            if (cursor != null && cursor.moveToFirst()) return track(uri, cursor.getString(0), cursor.getLong(1),
+                    cursor.getInt(2), size(cursor, 3));
         } catch (Exception ignored) {}
         String id = DocumentsContract.getDocumentId(uri);
         int separator = Math.max(id.indexOf(':'), id.lastIndexOf('/'));
@@ -432,10 +492,11 @@ final class Documents {
                         backups.getPath(), identity(track.uri()), outputReader == null ? -1 : outputReader.getFd(),
                         writer.getFd(), localDateAccess(destination)).toString());
             }
-            return result;
         } finally {
             if (created && result != Save.COPIED) discardEmptyExport(export);
         }
+        if (result == Save.UPDATED || result == Save.COPIED) refreshMedia(destination, tags);
+        return result;
     }
 
     private void discardEmptyExport(Uri export) {
@@ -487,12 +548,15 @@ final class Documents {
     }
 
     Save restore(Track track, String signature) throws Exception {
+        Save result;
         try (ParcelFileDescriptor source = open(track.uri(), "r");
              ParcelFileDescriptor target = open(track.uri(), "rw")) {
-            return Save.valueOf(python().callAttr("restore", source.getFd(), track.name(), signature,
+            result = Save.valueOf(python().callAttr("restore", source.getFd(), track.name(), signature,
                     workspace.getPath(), backups.getPath(), identity(track.uri()), target.getFd(),
                     localDateAccess(track.uri())).toString());
         }
+        if (result == Save.UPDATED) refreshMedia(track.uri(), null);
+        return result;
     }
 
     static String identity(Uri uri) {

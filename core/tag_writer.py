@@ -11,7 +11,7 @@ from core.cache_utils import mark_file_changed, file_signature
 
 from mutagen import File
 from core.extra_tags import read_remixer, write_remixer
-from core.tag_access import read_value, write_value, SUPPORTED_EXTENSIONS
+from core.tag_access import read_value, read_values, write_value, SUPPORTED_EXTENSIONS, CREDIT_FIELDS, credit_parts
 
 
 WRITABLE_FIELDS = {
@@ -74,6 +74,10 @@ def make_operation(
         or ""
     )
 
+    if field_name in CREDIT_FIELDS and field.get('status') != 'MANUAL':
+        from core.uniformity import multi_fields
+        if field_name in multi_fields(data):
+            return None
     if values_equal(
         current,
         proposed,
@@ -484,6 +488,9 @@ def apply_operations_to_file(
                 ]
             )
 
+            if (field in CREDIT_FIELDS and len(read_values(audio,field)) > 1
+                    and operation.get('source') != 'user_editor'):
+                raise ValueError('Несколько исполнителей в поле. Измените их вручную в редакторе.')
             write_value(audio, field, proposed)
 
         if file_signature(file_path) != current_signature:
@@ -561,25 +568,8 @@ def apply_operations_to_file(
                 operation["proposed"]
             )
 
-            actual_values = []
-
-            if verify_audio.tags:
-                actual_values = (
-                    verify_audio.tags.get(
-                        tag_name,
-                        [],
-                    )
-                    or []
-                )
-
-            actual = (
-                str(actual_values[0])
-                if actual_values
-                else ""
-            )
             actual = read_value(verify_audio, field)
-
-            if actual != expected:
+            if actual != expected or (field in CREDIT_FIELDS and read_values(verify_audio, field) != credit_parts(expected)):
                 verification_errors.append({
                     "field": field,
                     "expected": expected,

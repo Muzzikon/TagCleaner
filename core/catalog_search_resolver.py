@@ -389,6 +389,8 @@ def search_itunes(artist, title,refresh=False):
 
     results = []
     for item in data.get("results") or []:
+        if not isinstance(item, dict) or not item.get("kind"):
+            raise ValueError("iTunes: повреждённая строка выдачи. Повторите поиск позже.")
         if item.get("kind") != "song":
             continue
 

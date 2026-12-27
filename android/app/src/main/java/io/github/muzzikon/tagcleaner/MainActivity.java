@@ -62,7 +62,37 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.function.Consumer;
 
-public final class MainActivity extends Activity {
+public class MainActivity extends Activity {
+    private boolean fromPlayer;
+    private boolean leavingPlayer;
+
+    private void returnToPlayer() {
+        if (state.busy || state.waitingForMedia()) {
+            leavingPlayer = true;
+            return;
+        }
+        leavingPlayer = false;
+        if (state.detail != null && state.detail.readFailure() == null && hasTagChanges()) {
+            confirm("Вернуться в плеер?", "Несохранённые изменения тегов будут потеряны.",
+                    "Не сохранять", this::finishPlayer);
+        } else finishPlayer();
+    }
+
+    private void finishPlayer() {
+        if (state.detail != null && state.detail.readFailure() == null) {
+            var tags = state.detail.tags();
+            if (session != null) session.acceptExternal(state);
+            var result = new Intent().putExtra("edited", !tags.signature().equals(state.originalSignature))
+                    .putExtra("mediaId", android.content.ContentUris.parseId(getIntent().getData()));
+            for (String key : new String[]{"artist", "title", "album", "albumartist", "remixer"}) {
+                String value = tags.fields().optString(key);
+                if (value.length() <= 2048) result.putExtra(key, value);
+            }
+            setResult(RESULT_OK, result);
+        }
+        finish();
+    }
+
     private static final int FOLDER = 1, FILES = 2, ARTWORK = 3, EXPORT = 4, STORAGE_ACCESS = 5;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -83,6 +113,11 @@ public final class MainActivity extends Activity {
     private ListView trackList;
     private TrackAdapter adapter;
     private TextView heading, statusText, emptyText, trackCount;
+    private Button pickFolder, pickFiles, resetFilter;
+    private boolean compactWindow() {
+        var config = getResources().getConfiguration();
+        return config.screenWidthDp / config.fontScale < 385 || split;
+    }
     private Button menu, back, stop, section, queueAction, editOrder, applyOrder, storageAccess, applyEditor;
     private TextView orderHint;
     private ProgressBar progress, orderProgress;
@@ -131,9 +166,13 @@ public final class MainActivity extends Activity {
     public void onCreate(Bundle saved) {
         super.onCreate(saved);
         state = (Workspace) getLastNonConfigurationInstance();
-        if (state == null) state = session;
+        fromPlayer = this instanceof PlayerEditor;
+        if (!fromPlayer && state == null) state = session;
         boolean fresh = state == null;
-        if (fresh) session = state = new Workspace(getApplicationContext());
+        if (fresh) {
+            state = new Workspace(getApplicationContext());
+            if (!fromPlayer) session = state;
+        }
         tab = state.editorTab;
         if (saved != null) {
             tab = saved.getInt("tab");
@@ -148,7 +187,21 @@ public final class MainActivity extends Activity {
         }
         player = new TrackPlayer(this, this::updatePlayback, state::setMessage);
         build();
-        if (fresh) state.restoreLibrary();
+        if (fresh && fromPlayer) {
+            if (!PlayerEditor.PLAYER.equals(getCallingPackage()) || !Intent.ACTION_EDIT.equals(getIntent().getAction())) {
+                finish();
+                return;
+            }
+            if (session != null && (session.busy || session.orderPreview != null ||
+                    (session.detail != null && !session.draft.toString().equals(
+                            Workspace.fieldsCopy(session.detail.tags().fields()).toString())))) {
+                android.widget.Toast.makeText(this, "Сначала завершите изменения в TagCleaner.",
+                        android.widget.Toast.LENGTH_LONG).show();
+                finish();
+                return;
+            }
+            state.openFromPlayer(getApplicationContext(), getIntent().getData(), getIntent().getStringExtra("path"));
+        } else if (fresh) state.restoreLibrary();
     }
 
     @Override
@@ -170,7 +223,7 @@ public final class MainActivity extends Activity {
         rememberListPosition();
         playbackHandler.removeCallbacks(playbackTick);
         player.release();
-        state.rememberView(tab);
+        if (!fromPlayer) state.rememberView(tab);
         state.listener = null;
         super.onStop();
     }
@@ -270,7 +323,9 @@ public final class MainActivity extends Activity {
         toolbar.addView(menu, new LinearLayout.LayoutParams(dp(48), WRAP));
         applyEditor = button("✓", true, this::saveEditor);
         applyEditor.setTextSize(21);
-        toolbar.addView(applyEditor, new LinearLayout.LayoutParams(dp(52), WRAP));
+        var saveSize = new LinearLayout.LayoutParams(dp(52), WRAP);
+        saveSize.setMarginStart(dp(6));
+        toolbar.addView(applyEditor, saveSize);
         applyOrder = button("✓", true, state::applyOrder);
         applyOrder.setTextSize(21);
         applyOrder.setContentDescription("Применить порядок треков");
@@ -301,7 +356,7 @@ public final class MainActivity extends Activity {
         statusText.setMaxLines(2);
         statusText.setEllipsize(TextUtils.TruncateAt.END);
         statusText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        statusText.setOnClickListener(view -> new AlertDialog.Builder(this).setMessage(state.message)
+        statusText.setOnClickListener(view -> new AlertDialog.Builder(this).setMessage(state.statusMessage())
                 .setPositiveButton("Закрыть", null).show());
         statusBar.addView(statusText, new LinearLayout.LayoutParams(0, WRAP, 1));
         stop = button("Стоп", false, state::cancel);
@@ -318,7 +373,7 @@ public final class MainActivity extends Activity {
         body.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             int width = right - left;
             boolean narrow = width < dp(COMPACT_WIDTH_DP) || getResources().getConfiguration().fontScale >= 1.4f;
-            boolean wide = width >= dp(getResources().getConfiguration().fontScale >= 1.4f ? 880 : SPLIT_WIDTH_DP);
+            boolean wide = !fromPlayer && width >= dp(getResources().getConfiguration().fontScale >= 1.4f ? 880 : SPLIT_WIDTH_DP);
             if (wide != split || (wide && width != oldRight - oldLeft)) {
                 split = wide;
                 setPanes();
@@ -370,6 +425,8 @@ public final class MainActivity extends Activity {
             state.startOrder();
         });
         editOrder.setMaxWidth(dp(160));
+        editOrder.setContentDescription("Изменить порядок треков по дате");
+        if (getResources().getConfiguration().fontScale > 1.15f) editOrder.setText("Порядок");
         libraryTools.addView(editOrder, new LinearLayout.LayoutParams(WRAP, WRAP));
         add(panel, libraryTools, 0, 8, 12);
         orderHint = label("Зажмите трек и перетащите. Галочка сохранит новый порядок.", 14, R.color.muted, false);
@@ -434,8 +491,18 @@ public final class MainActivity extends Activity {
         emptyText = label("Выберите папку или файлы с музыкой", 17, R.color.muted, false);
         emptyText.setGravity(Gravity.CENTER);
         add(actions, emptyText, 0, 12, 0);
-        add(actions, button("Выбрать папку", true, () -> chooseAudio(FOLDER)), 0, 8, 0);
-        add(actions, button("Выбрать файлы", false, () -> chooseAudio(FILES)), 0, 0, 0);
+        pickFolder = button("Выбрать папку", true, () -> chooseAudio(FOLDER));
+        pickFiles = button("Выбрать файлы", false, () -> chooseAudio(FILES));
+        resetFilter = button("Показать все треки", true, () -> {
+            state.filter = 0;
+            state.listIndex = state.listOffset = 0;
+            queryField.setText("");
+            hideKeyboard();
+            render();
+        });
+        add(actions, pickFolder, 0, 8, 0);
+        add(actions, pickFiles, 0, 0, 0);
+        add(actions, resetFilter, 0, 0, 0);
         empty.addView(actions, new ScrollView.LayoutParams(MATCH, WRAP));
         stack.addView(empty, new FrameLayout.LayoutParams(MATCH, MATCH));
         trackList.setEmptyView(empty);
@@ -597,7 +664,7 @@ public final class MainActivity extends Activity {
         back.setVisibility(editing || selecting || detailOpen || searching ? View.VISIBLE : View.GONE);
         back.setText(editing || selecting || searching ? "×" : "‹");
         back.setContentDescription(editing ? "Отменить перестановку" : selecting ? "Снять выделение"
-                : searching ? "Очистить поиск" : "К списку треков");
+                : searching ? "Очистить поиск" : fromPlayer ? "Вернуться в Retro Personal" : "К списку треков");
         heading.setText(editing ? "Порядок треков" : selecting ? "Выбрано: " + state.selectedRows.size()
                 : detailOpen ? "Трек" : "TagCleaner");
         if (Build.VERSION.SDK_INT >= 33) {
@@ -628,6 +695,18 @@ public final class MainActivity extends Activity {
     }
 
     private void render() {
+        if (fromPlayer && !state.busy && !isFinishing()) {
+            if (state.detail == null) {
+                android.widget.Toast.makeText(this, state.message, android.widget.Toast.LENGTH_LONG).show();
+                setResult(RESULT_FIRST_USER);
+                finish();
+                return;
+            }
+            if (leavingPlayer && !state.waitingForMedia()) {
+                returnToPlayer();
+                return;
+            }
+        }
         boolean editing = state.orderPreview != null;
         boolean selecting = !state.selectedRows.isEmpty();
         boolean listVisible = editing || selecting || split || !state.showDetail;
@@ -637,10 +716,8 @@ public final class MainActivity extends Activity {
         applyOrder.setVisibility(editing ? View.VISIBLE : View.GONE);
         applyOrder.setEnabled(!state.busy && draggedTrack == null && state.orderChanged());
         back.setEnabled((!editing && !selecting) || (!state.busy && draggedTrack == null));
-        menu.setVisibility(editing ? View.GONE : View.VISIBLE);
-        menu.setContentDescription(selecting ? "Действия с выбранными треками" : "Действия с библиотекой");
+        menu.setVisibility(editing || fromPlayer ? View.GONE : View.VISIBLE);
         updateStorageAccess();
-        libraryFilters.setVisibility(editing ? View.GONE : View.VISIBLE);
         orderHint.setVisibility(editing ? View.VISIBLE : View.GONE);
         editOrder.setVisibility(!editing && !selecting && state.filter == 0 && state.search.trim().isEmpty() && state.rows.size() > 1
                 ? View.VISIBLE : View.GONE);
@@ -658,8 +735,18 @@ public final class MainActivity extends Activity {
                     Math.min(state.listIndex, adapter.rows.size() - 1), state.listOffset);
             updateFilterLabel();
             trackCount.setText(getString(R.string.track_count, adapter.rows.size()));
-            emptyText.setText(state.rows.isEmpty() ? "Выберите папку или файлы с музыкой" : "В этом разделе нет треков по вашему запросу");
         }
+        boolean emptyLibrary = state.rows.isEmpty();
+        boolean loading = emptyLibrary && state.busy;
+        emptyText.setText(loading ? "Загружаем библиотеку…" : emptyLibrary
+                ? "Выберите папку с музыкой или отдельные треки"
+                : state.search.trim().isEmpty() ? "В этом разделе пока нет треков" : "Ничего не найдено");
+        pickFolder.setVisibility(emptyLibrary && !loading ? View.VISIBLE : View.GONE);
+        pickFiles.setVisibility(pickFolder.getVisibility());
+        resetFilter.setVisibility(emptyLibrary ? View.GONE : View.VISIBLE);
+        libraryFilters.setVisibility(editing || emptyLibrary ? View.GONE : View.VISIBLE);
+        menu.setContentDescription(selecting ? "Действия с выбранными треками"
+                : !split && state.showDetail ? "Действия с треком" : "Действия с библиотекой");
         if (seenDetail != state.detailRevision || builtTab != tab) renderDetail();
         updateSelectionUi();
         Workspace.Detail active = state.detail;
@@ -686,6 +773,11 @@ public final class MainActivity extends Activity {
         if (state.showReleaseResults) {
             state.showReleaseResults = false;
             showReleaseOptions();
+        }
+        if (state.reviewNotice != null) {
+            var review = state.reviewNotice;
+            state.reviewNotice = null;
+            showLibraryReview(review, "", -1);
         }
         if (state.releaseNotice != null) {
             ReleaseCatalog.Choice choice = state.releaseNotice;
@@ -776,15 +868,23 @@ public final class MainActivity extends Activity {
         statusBar.setVisibility(state.message.isEmpty() ? View.GONE : View.VISIBLE);
         boolean savingOrder = state.busy && state.orderTotal > 0;
         boolean recognizing = state.busy && state.recognitionTotal > 0;
-        orderProgress.setVisibility(savingOrder || recognizing ? View.VISIBLE : View.GONE);
+        boolean scanning = state.busy && state.scanTotal > 0;
+        orderProgress.setVisibility(savingOrder || recognizing || scanning ? View.VISIBLE : View.GONE);
+        if (scanning) {
+            orderProgress.setMax(state.scanTotal);
+            orderProgress.setProgress(state.scanDone, true);
+            orderProgress.setContentDescription("Чтение тегов · " + state.scanDone + " из " + state.scanTotal);
+        }
         if (savingOrder || recognizing) {
             orderProgress.setMax(savingOrder ? state.orderTotal : state.recognitionTotal);
             orderProgress.setProgress(savingOrder ? state.orderDone : state.recognitionDone, true);
             orderProgress.setContentDescription(recognizing ? "Прогресс анализа аудио" : "Прогресс сохранения порядка");
         }
-        progress.setVisibility(state.busy && !savingOrder && !recognizing ? View.VISIBLE : View.GONE);
+        progress.setVisibility(state.busy && !scanning && !savingOrder && !recognizing ? View.VISIBLE : View.GONE);
         stop.setVisibility(state.busy && state.canCancel ? View.VISIBLE : View.GONE);
-        if (!statusText.getText().toString().equals(state.message)) statusText.setText(state.message);
+        String current = state.statusMessage();
+        if (scanning) current = (100L * state.scanDone / state.scanTotal) + "%  ·  " + current;
+        if (!statusText.getText().toString().equals(current)) statusText.setText(current);
     }
 
     private void renderDetail() {
@@ -842,19 +942,35 @@ public final class MainActivity extends Activity {
 
     private void showTags(Workspace.Detail data) {
         Workspace.RecognitionCheck check = state.audioChecks.get(data.row());
-        if (check == null) action("Распознать по звуку", false, () -> state.recognizeAudio(Collections.singletonList(data.row())));
-        else action("Результат распознавания", false, () -> showRecognition(check));
-        if (state.releases.isEmpty()) action("Найти релиз", false, () -> searchCatalog(false));
-        else action("Выбрать релиз · " + state.releases.size(), false, this::showReleaseOptions);
+        var release = button(state.releases.isEmpty() ? "Найти релиз" : "Релизы · " + state.releases.size(),
+                false, () -> { if (state.releases.isEmpty()) searchCatalog(false); else showReleaseOptions(); });
+        var audio = button(check == null ? "Распознать по звуку" : "Сверить результат", false, () -> {
+            if (check == null) state.recognizeAudio(Collections.singletonList(data.row()));
+            else showRecognition(check);
+        });
+        detailActions.add(release);
+        detailActions.add(audio);
+        if (compactWindow()) {
+            add(detailContent, release, 0, 7, 0);
+            add(detailContent, audio, 0, 7, 0);
+        } else {
+            var tools = line();
+            var left = new LinearLayout.LayoutParams(0, MATCH, 1);
+            left.setMarginEnd(dp(8));
+            tools.addView(release, left);
+            tools.addView(audio, new LinearLayout.LayoutParams(0, MATCH, 1));
+            add(detailContent, tools, 0, 12, 0);
+        }
         if (state.chosenEdition != null) {
             add(detailContent, label(state.chosenEdition.name() + " · " + state.chosenEdition.provider().label,
                     14, R.color.accent, false), 0, 10, 0);
         }
         addTagGroup("Трек и участники", 0, 1, 7);
         addTagGroup("Альбом и нумерация", 2, 3, 4, 5, 6);
+        add(detailContent, label("Инструменты", 16, R.color.text, true), 8, 10, 0);
         action("Исправить оформление тегов", false, state::clean);
         action("Заполнить из имени файла", false, this::fillFromFilename);
-        action("Переименовать файл по тегам", false, () -> {
+        if (!fromPlayer) action("Переименовать файл по тегам", false, () -> {
             if (hasTagChanges()) {
                 state.setMessage("Сначала подтвердите изменения тегов галочкой.");
             } else state.suggestRename();
@@ -891,6 +1007,15 @@ public final class MainActivity extends Activity {
             });
             detailActions.add(editor);
             add(group, editor, 0, 10, 0);
+            if ("artist".equals(field)) {
+                var tip = label("Несколько исполнителей  ·  Подробнее", 13, R.color.accent, true);
+                tip.setMinHeight(dp(44));
+                tip.setGravity(Gravity.CENTER_VERTICAL);
+                tip.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Несколько исполнителей")
+                        .setMessage("Для обычного отображения используйте Oliverse & Myro. Если в имени группы есть &, пишите Dodge & Fuski x Virtual Riot.\n\nТочка с запятой создаёт отдельные значения в полях исполнителя, исполнителя альбома и ремиксера. Некоторые плееры покажут только одно из них.")
+                        .setPositiveButton("Понятно", null).show());
+                add(group, tip, 0, 4, 0);
+            }
         }
         add(detailContent, group, 0, 12, 0);
     }
@@ -1207,6 +1332,11 @@ public final class MainActivity extends Activity {
         if (!edition.date().isEmpty()) parts.add(edition.date());
         if (!edition.country().isEmpty()) parts.add(edition.country().equals("XW") ? "Весь мир" : edition.country());
         if (!edition.format().isEmpty()) parts.add(edition.format());
+        if (edition.position() > 0) parts.add("Трек " + edition.position());
+        if (state.releases.stream().anyMatch(other -> other != edition && other.provider() == edition.provider()
+                && other.name().equalsIgnoreCase(edition.name()) && !other.id().equals(edition.id()))) {
+            parts.add("ID " + edition.id().substring(0, Math.min(12, edition.id().length())));
+        }
         if (!edition.official()) parts.add("Неофициальное издание");
         return String.join(" · ", parts);
     }
@@ -1235,22 +1365,34 @@ public final class MainActivity extends Activity {
             add(content, label("Название альбома из ваших правок", 13, R.color.accent, false), 0, 8, 0);
         }
         String warning = editionWarning(choice.edition());
+        if (!choice.review().isEmpty()) add(content, label(choice.review(), 14, R.color.accent, false), 0, 8, 0);
         if (!warning.isEmpty()) add(content, label(warning, 13, R.color.accent, false), 0, 8, 0);
         var fields = column();
         fields.setBackground(shape(R.color.background, R.color.outline, 12));
         fields.setPadding(dp(14), dp(12), dp(14), dp(12));
-        for (int i = 0; i < Workspace.FIELDS.length; i++) {
-            String value = choice.tags().get(Workspace.FIELDS[i]);
-            if (value != null && !value.isEmpty()) addReleaseField(fields, Workspace.LABELS[i], value);
-        }
-        if (!choice.barcode().isEmpty()) addReleaseField(fields, "Штрихкод", choice.barcode());
+        var historical = new android.widget.CheckBox(this);
+        historical.setChecked(true);
+        historical.setText("Как в публикации артиста или лейбла");
+        historical.setTextColor(getColor(R.color.text));
+        if (choice.storeTags() != null) add(content, historical, 0, 8, 0);
+        Runnable renderCredit = () -> {
+            fields.removeAllViews();
+            var tags = historical.isChecked() ? choice.tags() : choice.storeTags();
+            for (int i = 0; i < Workspace.FIELDS.length; i++) {
+                String value = tags.get(Workspace.FIELDS[i]);
+                if (value != null && !value.isEmpty()) addReleaseField(fields, Workspace.LABELS[i], value);
+            }
+            if (!choice.barcode().isEmpty()) addReleaseField(fields, "Штрихкод", choice.barcode());
+        };
+        historical.setOnCheckedChangeListener((view, checked) -> renderCredit.run());
+        renderCredit.run();
         add(content, fields, 0, 0, 0);
         var dialog = new AlertDialog.Builder(this).setTitle(choice.edition().name())
                 .setView(editionScroll(content))
                 .setNegativeButton("Назад", (view, which) -> showReleaseOptions())
                 .setPositiveButton("Заполнить теги", (view, which) -> {
                     setTab(0);
-                    state.useRelease(choice);
+                    state.useRelease(choice, historical.isChecked() ? choice.tags() : choice.storeTags());
                 }).create();
         add(content, button("Обложка этого релиза", false, () -> {
             dialog.dismiss();
@@ -1451,6 +1593,92 @@ public final class MainActivity extends Activity {
                 }).setNegativeButton("Отмена", null).show();
     }
 
+    private void showLibraryReview(Workspace.Review review, String kind, int groupIndex) {
+        var report = review.report();
+        boolean saved = report.optBoolean("saved");
+        var groups = report.optJSONArray("groups");
+        var choices = new ArrayList<AlbumOption>();
+        var actions = new ArrayList<Runnable>();
+        var builder = new AlertDialog.Builder(this);
+        if (kind.isEmpty()) {
+            builder.setTitle(saved ? "Подтверждённые решения" : "Проверка библиотеки");
+            String summary = (saved ? "Подтверждено · " : "С замечаниями · ") + report.optInt("affected") + " из " + report.optInt("total")
+                    + "\nСверено по звуку · " + report.optInt("checked") + "   Пропущено · " + report.optInt("skipped")
+                    + "\nПроверка по сохранённым данным, без сети.";
+            choices.add(new AlbumOption("Итоги",summary,"Как сверить треки по звуку"));
+            actions.add(() -> new AlertDialog.Builder(this).setTitle("Проверка звучания")
+                    .setMessage("Выделите группу в отчёте или зажмите трек в библиотеке. В меню выберите «Распознать по звуку». После распознавания откройте проверку заново.")
+                    .setPositiveButton("Назад",(d,w) -> showLibraryReview(review,"",-1)).show());
+            var counts = new java.util.LinkedHashMap<String, Set<Integer>>();
+            for (int i=0; i<groups.length(); i++) {
+                var group = groups.optJSONObject(i);
+                String label = group.optString("label");
+                var ids = counts.computeIfAbsent(label, unused -> new LinkedHashSet<>());
+                var members = group.optJSONArray("members");
+                for (int n=0; n<members.length(); n++) ids.add(members.optJSONObject(n).optInt("i"));
+            }
+            counts.forEach((label,ids) -> {
+                choices.add(new AlbumOption(label,"","Треков · " + ids.size()));
+                actions.add(() -> showLibraryReview(review,label,-1));
+            });
+            builder.setNegativeButton("Закрыть",null)
+                    .setNeutralButton(saved ? "К проверке" : "Подтверждённые",
+                            (d,w) -> state.reviewLibrary(!saved,new org.json.JSONArray()));
+        } else if (groupIndex < 0) {
+            builder.setTitle(kind);
+            for (int i=0; i<groups.length(); i++) {
+                var group = groups.optJSONObject(i);
+                if (!kind.equals(group.optString("label"))) continue;
+                int index = i;
+                var members = group.optJSONArray("members");
+                choices.add(new AlbumOption(group.optString("scope"),
+                        members.optJSONObject(0).optJSONArray("reasons").optString(0),"Треков · " + members.length()));
+                actions.add(() -> showLibraryReview(review,kind,index));
+                if ("album".equals(group.optString("kind")) && !saved)
+                    builder.setPositiveButton("Сверить названия",(d,w) -> chooseAlbum());
+            }
+            builder.setNegativeButton("Назад",(d,w) -> showLibraryReview(review,"",-1));
+        } else {
+            var group = groups.optJSONObject(groupIndex);
+            builder.setTitle(group.optString("scope"));
+            var members = group.optJSONArray("members");
+            var targets = new LinkedHashSet<Workspace.Row>();
+            var receipts = new org.json.JSONArray();
+            for (int i=0; i<members.length(); i++) {
+                var member = members.optJSONObject(i);
+                var row = review.rows().get(member.optInt("i"));
+                targets.add(row);
+                var reasons = member.optJSONArray("reasons");
+                var keys = member.optJSONArray("keys");
+                var text = new StringBuilder();
+                for (int n=0; n<keys.length(); n++) {
+                    if (n>0) text.append('\n');
+                    text.append(reasons.optString(n));
+                    receipts.put(keys.optString(n));
+                }
+                choices.add(new AlbumOption(member.optString("title"),text.toString(),member.optString("file")));
+                actions.add(() -> confirmDiscard(() -> {
+                    if (!state.rows.contains(row)) { state.setMessage("Повторите проверку библиотеки."); return; }
+                    tab = "cover".equals(group.optString("kind")) ? 1 : 0;
+                    state.open(row);
+                }));
+            }
+            builder.setNegativeButton("Назад",(d,w) -> showLibraryReview(review,kind,-1))
+                    .setNeutralButton("Выделить",(d,w) -> confirmDiscard(() -> {
+                        state.selectedRows.clear();
+                        state.selectedRows.addAll(targets);
+                        state.selectedRows.retainAll(state.rows);
+                        state.showDetail = false;
+                        render();
+                    }))
+                    .setPositiveButton(saved ? "Вернуть" : "Оставить",(d,w) ->
+                        confirm(saved ? "Вернуть замечания?" : "Оставить как есть?",
+                                "Треков в группе · " + targets.size() + "\nФайлы не изменятся. Решение можно отменить.",
+                                "Подтвердить",() -> state.reviewLibrary(saved,receipts)));
+        }
+        builder.setAdapter(new AlbumAdapter(choices),(dialog,index) -> actions.get(index).run()).show();
+    }
+
     private void chooseAlbum() {
         var groups = state.albumGroups();
         if (groups.isEmpty()) {
@@ -1460,7 +1688,7 @@ public final class MainActivity extends Activity {
         var albums = new ArrayList<>(groups.keySet());
         var choices = new ArrayList<AlbumOption>();
         for (var album : albums) {
-            choices.add(new AlbumOption(album.name(), album.artist(), "Треков · " + groups.get(album).size()));
+            choices.add(new AlbumOption(album.name(), album.artist() + (album.scope().isEmpty() ? "" : " · " + album.scope()), "В библиотеке · " + groups.get(album).size()));
         }
         new AlertDialog.Builder(this).setTitle("Названия альбомов")
                 .setAdapter(new AlbumAdapter(choices), (dialog, index) -> {
@@ -1508,10 +1736,11 @@ public final class MainActivity extends Activity {
         var counts = new java.util.LinkedHashMap<String, Integer>();
         for (var row : group) counts.merge(row.tags.fields().optString("album"), 1, Integer::sum);
         counts.putIfAbsent(album.name(), 0);
+        counts.putIfAbsent(album.name() + " EP", 0);
         counts.putIfAbsent(album.name() + " - EP", 0);
         counts.putIfAbsent(album.name() + " - Single", 0);
         var choices = new ArrayList<AlbumOption>();
-        counts.forEach((name, count) -> choices.add(new AlbumOption(name, "",
+        counts.forEach((name, count) -> choices.add(new AlbumOption(name, name.endsWith(" EP") && !name.endsWith(" - EP") ? "EP входит в название" : "",
                 count == 0 ? "Новый вариант" : "Уже так названо · " + count + " из " + group.size())));
         new AlertDialog.Builder(this).setTitle("Название для всего альбома")
                 .setAdapter(new AlbumAdapter(choices), (dialog, index) -> {
@@ -1528,38 +1757,57 @@ public final class MainActivity extends Activity {
             openSelectionMenu();
             return;
         }
-        var popup = new PopupMenu(this, menu);
-        var entries = popup.getMenu();
-        entries.add(0, FOLDER, 0, "Выбрать папку");
-        entries.add(0, FILES, 1, "Выбрать файлы");
-        if (state.folder != null || !state.pickedFiles.isEmpty()) entries.add(0, 5, 2, "Пересканировать библиотеку");
-        if (state.queueSize() > 0) entries.add(0, 6, 3, "Вшить обложки из очереди");
-        if (!state.busy && state.rows.size() > 1 && state.orderPreview == null)
-            entries.add(0, 11, 3, "Сверить названия альбомов");
-        entries.add(0, 7, 4, "Резервные копии");
-        if (Build.VERSION.SDK_INT >= 30) {
-            if (storageAccess.getVisibility() != View.VISIBLE)
-                entries.add(0, 8, 5, DocumentTimes.hasFullAccess() ? "Доступ к файлам включён" : "Доступ к файлам");
-        }
-        entries.add(0, 9, 6, "Тема оформления");
-        if (state.detail != null && (state.showDetail || split)) {
-            entries.add(0, 10, 7, "Перечитать файл");
-        }
-        popup.setOnMenuItemClickListener(item -> {
-            switch (item.getItemId()) {
-                case FOLDER, FILES -> chooseAudio(item.getItemId());
-                case 5 -> confirmDiscard(state::load);
-                case 6 -> confirmBatch(null);
-                case 7 -> state.showBackups();
-                case 8 -> openStorageSettings(null);
-                case 9 -> showThemeOptions();
-                case 10 -> confirmDiscard(state::refreshTrack);
-                case 11 -> chooseAlbum();
-                default -> { return false; }
+        boolean track = state.detail != null && (state.showDetail || split);
+        var sheet = new AlertDialog.Builder(this).create();
+        var scroll = new ScrollView(this);
+        var panel = column();
+        panel.setPadding(dp(16), dp(12), dp(16), dp(12));
+        scroll.addView(panel);
+        class Items {
+            void group(String title) {
+                var heading = label(title, 15, R.color.accent, true);
+                if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+                add(panel, heading, 10, 8, 4);
             }
-            return true;
-        });
-        popup.show();
+            void item(String text, Runnable task) {
+                var row = button(text, false, () -> { sheet.dismiss(); task.run(); });
+                row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                row.setPaddingRelative(dp(14),dp(6),dp(14),dp(6));
+                add(panel, row, 0, 5, 0);
+            }
+        }
+        var items = new Items();
+        if (track) {
+            items.group("Трек");
+            items.item("Перечитать теги из файла", () -> confirmDiscard(state::refreshTrack));
+        }
+        if (!track || split) {
+            items.group("Библиотека");
+            if (!state.rows.isEmpty()) items.item("Проверить библиотеку", () -> state.reviewLibrary(false, new org.json.JSONArray()));
+            if (state.rows.size() > 1) items.item("Сверить названия альбомов", this::chooseAlbum);
+            if (state.queueSize() > 0 && state.filter != 4) items.item("Вшить обложки из очереди · " + state.queueSize(), () -> confirmBatch(null));
+            if (state.folder != null || !state.pickedFiles.isEmpty())
+                items.item("Пересканировать файлы", () -> confirmDiscard(state::load));
+            if (!state.rows.isEmpty()) {
+                items.group("Открыть музыку");
+                items.item("Выбрать папку", () -> chooseAudio(FOLDER));
+                items.item("Выбрать отдельные файлы", () -> chooseAudio(FILES));
+            }
+        }
+        items.group("Настройки");
+        items.item("Резервные копии", state::showBackups);
+        if (Build.VERSION.SDK_INT >= 30 && storageAccess.getVisibility() != View.VISIBLE)
+            items.item("Доступ к файлам" + (DocumentTimes.hasFullAccess() ? " · включён" : ""), () -> openStorageSettings(null));
+        items.item("Тема оформления", this::showThemeOptions);
+        sheet.setView(scroll);
+        sheet.setButton(AlertDialog.BUTTON_NEGATIVE, "Закрыть", (d,w) -> d.dismiss());
+        sheet.show();
+        var window = sheet.getWindow();
+        if (window != null) {
+            window.setGravity(Gravity.BOTTOM);
+            int width = Math.min(dp(520), getResources().getDisplayMetrics().widthPixels);
+            window.setLayout(width, WRAP);
+        }
     }
 
     private void openSelectionMenu() {
@@ -1809,6 +2057,8 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30 && root.getRootWindowInsets() != null
                 && root.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
             hideKeyboard();
+        } else if (fromPlayer) {
+            returnToPlayer();
         } else if (!state.selectedRows.isEmpty()) {
             if (!state.busy && draggedTrack == null) {
                 state.selectedRows.clear();

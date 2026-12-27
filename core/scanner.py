@@ -4,7 +4,7 @@ from mutagen.easyid3 import EasyID3
 from mutagen.easymp4 import EasyMP4Tags
 from mutagen.id3 import ID3FileType
 from mutagen.mp4 import MP4
-from core.tag_access import read_value
+from core.tag_access import read_value, display_values
 from core.cache_utils import file_signature
 from core.tag_policy import (
     analyze_raw_tags,
@@ -206,9 +206,7 @@ def _scan_value(audio, field, getters):
         return ''
     if isinstance(values, str):
         values = [values]
-    if field == 'remixer':
-        return '; '.join(str(value) for value in values if str(value))
-    return str(values[0]) if values else ''
+    return display_values(field, values)
 
 
 def scan_file(file_path, *, raw_audio=None, return_audio=False):
@@ -232,6 +230,17 @@ def scan_file(file_path, *, raw_audio=None, return_audio=False):
     elif isinstance(audio, MP4):
         getters = EasyMP4Tags.Get
     raw_tags = extract_raw_tags(path, raw_audio=audio)
+    # Freeform MP4 atoms are bytes, so extract_raw_tags intentionally skips them.
+    # Recover the decoded text list for the multi-value overwrite guard.
+    if isinstance(audio, MP4) and audio.tags is not None:
+        getter = EasyMP4Tags.Get.get('remixer')
+        if getter:
+            try:
+                remixers = getter(audio.tags, 'remixer')
+            except KeyError:
+                remixers = []
+            if len(remixers) > 1:
+                raw_tags['----:com.apple.iTunes:REMIXER'] = list(remixers)
     date = _scan_value(audio, "date", getters)
     if not date:
         if getters is None:
@@ -258,6 +267,7 @@ def scan_file(file_path, *, raw_audio=None, return_audio=False):
         "genre": _scan_value(audio, "genre", getters),
         "remixer": _scan_value(audio, "remixer", getters),
 
+        "_credits_read": True,
         "raw_tags": raw_tags,
         "tag_findings": tag_findings,
 

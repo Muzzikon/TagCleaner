@@ -1484,6 +1484,12 @@ def protect_historical_artist_name(
     artist_plan = dict(artist_plan or {})
     if artist_plan.get("status") != "SAFE":
         return artist_plan
+    from core.artist_history import separate_projects, project_ids
+    before = artist_plan.get("current") or data.get("artist") or ""
+    after = artist_plan.get("proposed") or ""
+    if separate_projects(before, after):
+        return make_field(current=before, proposed=after, status="REVIEW",
+                          reason="Варианты относятся к разным проектам. Проверьте имя по конкретному изданию.")
     if data.get("_artist_name_preference") == "current":
         items = (_musicbrainz_for_final_identity(data).get("artist-credit") or [])
         if any(identity.get("id") and identity.get("canonical_name") != identity.get("credited_name")
@@ -1494,6 +1500,10 @@ def protect_historical_artist_name(
     proposed = clean_spaces(artist_plan.get("proposed") or "")
     filename_artist = clean_spaces(_filename_artist_text(data.get("path")))
 
+    if (current != proposed and current.casefold() == proposed.casefold() and project_ids(current)
+            and not (release_context_selection or {}).get('selected')):
+        return make_field(current=current, proposed=current, status='KEEP',
+                          reason='Сохранено написание артиста в файле до подтверждения издания.')
     if not (current and proposed and filename_artist):
         return artist_plan
 
@@ -2388,44 +2398,6 @@ def plan_album(
     )
 
 
-def _format_release_position(
-    number,
-    total,
-):
-    """
-    Формирует стандартное значение:
-
-    1 + 5 -> 1/5
-    1 + None -> 1
-
-    Поддерживает также A1 / B2.
-    """
-
-    if number is None:
-        return ""
-
-    number = str(
-        number
-    ).strip()
-
-    if not number:
-        return ""
-
-    if total is None:
-        return number
-
-    total = str(
-        total
-    ).strip()
-
-    if not total:
-        return number
-
-    return (
-        f"{number}/{total}"
-    )
-
-
 def _make_release_preview_field(
     current,
     proposed,
@@ -2543,57 +2515,11 @@ def build_release_metadata_preview(
     # TRACK
     # -----------------------------------------
 
-    proposed_tracknumber = (
-        _format_release_position(
-            context.get(
-                "track_number"
-            ),
-            context.get(
-                "track_total"
-            ),
-        )
-    )
-
-    # -----------------------------------------
-    # DISC
-    #
-    # Если релиз однодисковый и Disc Number
-    # сейчас отсутствует — пока НЕ начинаем
-    # массово добавлять 1/1.
-    #
-    # Но:
-    # - существующий Disc Number проверяем;
-    # - для многодискового релиза добавляем.
-    # -----------------------------------------
-
-    current_discnumber = (
-        data.get(
-            "discnumber"
-        )
-        or ""
-    )
-
-    disc_number = (
-        context.get(
-            "disc_number"
-        )
-    )
-
-    disc_total = (
-        context.get(
-            "disc_total"
-        )
-    )
-
-    proposed_discnumber = ""
-
-    if (current_discnumber or (str(disc_total or "").isdigit() and int(disc_total) > 1)):
-        proposed_discnumber = (
-            _format_release_position(
-                disc_number,
-                disc_total,
-            )
-        )
+    from core.edition_numbers import numbers
+    positions = numbers(context)
+    proposed_tracknumber = positions['tracknumber'] or data.get('tracknumber') or ''
+    proposed_discnumber = positions['discnumber'] or data.get('discnumber') or ''
+    result["missing_numbers"] = [field for field, value in positions.items() if not value]
 
     result["fields"] = {
         "album": (
@@ -2638,7 +2564,7 @@ def build_release_metadata_preview(
 
         "discnumber": (
             _make_release_preview_field(
-                current_discnumber,
+                data.get("discnumber") or "",
                 proposed_discnumber,
             )
         ),
@@ -3334,11 +3260,16 @@ def build_change_plan(
             release_context_selection=release_context_selection,
         )
 
-        artist_plan = protect_historical_artist_name(
-            data=data,
-            artist_plan=artist_plan,
-            release_context_selection=release_context_selection,
-        )
+    artist_plan = protect_historical_artist_name(
+        data=data,
+        artist_plan=artist_plan,
+        release_context_selection=release_context_selection,
+    )
+    from core.artist_history import separate_projects
+    if (albumartist_plan.get('status') == 'SAFE' and
+            separate_projects(albumartist_plan.get('current'), albumartist_plan.get('proposed'))):
+        albumartist_plan = {**albumartist_plan, 'status':'REVIEW',
+                            'reason':'Проверьте проект исполнителя альбома по выбранному выпуску.'}
 
     if data.get("_artist_name_preference") == "ask":
         selection = release_context_selection or {}

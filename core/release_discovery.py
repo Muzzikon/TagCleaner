@@ -24,21 +24,25 @@ def same_track(artist,title,other_artist,other_title,*,known_entities=()):
     return bool(left and left==right and identities_match(
         {'artist':other_artist,'title':title},{'artist':other_artist,'title':other_title}))
 
-def apple_context(row,album,country='US'):
+def apple_context(row,album,country='US',songs=()):
     """Keep release facts from the collection and track facts from its song."""
     raw=row.get('raw') or {};name=album.get('collectionName') or row.get('album','')
     from core.verified_spellings import artist_credit
-    aa=album.get('artistName') or '';discs=raw.get('discCount')
-    return {'source':'itunes','source_url':raw.get('collectionViewUrl') or row.get('url'),
+    from core.edition_numbers import store_positions
+    aa=album.get('artistName') or ''
+    from core.artist_history import apple_edition
+    context = {'source':'itunes','source_url':raw.get('collectionViewUrl') or row.get('url'),
         'release_id':'itunes:'+str(row['collection_id']),'track_id':str(row.get('track_id','')),
         'title':name,'primary_type':'Single' if re.search(r'\s[-–—]\sSingle$',name,re.I) else 'EP' if re.search(r'\s[-–—]\sEP$|\sEP$',name,re.I) else '',
         'secondary_types':['Compilation'] if aa.casefold() in ('various artists','various') else [],
         'date':str(album.get('releaseDate') or '')[:10],
         'album_artist_credit':artist_credit(aa),'track_title':row.get('title',''),'track_artist_credit':artist_credit(row.get('artist','')),
-        'track_number':str(row.get('track_number') or ''),
-        'track_total':row.get('track_count') if discs==1 else None,
-        'disc_number':raw.get('discNumber'),'disc_total':discs,'country':country,
+        **store_positions('apple', album, raw, songs), 'country':country,
         **({'duration':float(raw['trackTimeMillis'])/1000} if raw.get('trackTimeMillis') else {})}
+    if (str(album.get('collectionId')) == str(row['collection_id']) == str(raw.get('collectionId'))
+            and str(raw.get('trackId')) == str(row.get('track_id'))):
+        return apple_edition(context)
+    return context
 
 
 def _agreed_shazam(data,compatible):
@@ -67,11 +71,12 @@ def _audio_apple_editions(data,compatible,request):
         result=[]
         for raw in rows:
             if raw.get('kind')!='song' or str(raw.get('collectionId'))!=album_id:continue
-            if not compatible(raw.get('artistName') or '',raw.get('trackName') or ''):continue
             row={'raw':raw,'collection_id':album_id,'track_id':raw.get('trackId'),
                  'title':raw.get('trackName') or '', 'artist':raw.get('artistName') or '',
                  'track_number':raw.get('trackNumber'),'track_count':raw.get('trackCount')}
-            result.append(apple_context(row,album,country))
+            context = apple_context(row,album,country,rows)
+            if compatible(context['track_artist_credit'], row['title']) or compatible(row['artist'], row['title']):
+                result.append(context)
         if result:return result
     return []
 
@@ -120,8 +125,14 @@ def discover(data,artist,title,album_query='',source_url='',progress=None):
     queries = [(artist, title)]
     if recognized and recognized != {'artist':artist, 'title':title}:
         queries.insert(0, (recognized['artist'], recognized['title']))
-    alias = {'slugz': 'SNAILS', 'snails': 'SLUGZ',
-             'ewun': 'Kill the Noise', 'kill the noise': 'Ewun'}.get(artist.casefold())
+    from core.artist_history import search_variant, APPLE, project_ids
+    alias = search_variant(artist)
+    def candidate(credit, caption):
+        if alias and same_track(alias,title,credit,caption):
+            return True
+        return ('slugz' in project_ids(artist) and {'slugz','snails'} <= project_ids(credit)
+                and same_track(artist+' & SNAILS',title,credit,caption))
+
     if alias:
         queries.append((alias, title))
     queries += [(c['track_artist_credit'],title) for c in verified if c.get('track_artist_credit')]
@@ -192,7 +203,10 @@ def discover(data,artist,title,album_query='',source_url='',progress=None):
         for search_artist, search_title in queries:
             stage('Запрос Apple Music')
             rows=search_itunes(search_artist,search_title,refresh=True)
-            rows=[r for r in rows if compatible(r.get('artist',''),r.get('title',''))]
+            rows=[r for r in rows if compatible(r.get('artist',''),r.get('title',''))
+                  or (str(r.get('collection_id')) in APPLE and
+                      compatible(APPLE[str(r['collection_id'])].artist, r.get('title','')))
+                  or candidate(r.get('artist',''),r.get('title',''))]
             if rows:break
         ids=list(dict.fromkeys(str(r['collection_id']) for r in rows if r.get('collection_id')))
         if len(ids)>25:warnings.append('Найдено больше 25 изданий; уточните название альбома или сборника для остальных вариантов.')
@@ -201,10 +215,25 @@ def discover(data,artist,title,album_query='',source_url='',progress=None):
             stage('Проверяем альбомы Apple Music')
             payload=_request_json('https://itunes.apple.com/lookup',{'id':','.join(ids[:25]),'country':'US'},'itunes')
             albums={str(a.get('collectionId')):a for a in payload.get('results',[]) if a.get('wrapperType')=='collection'}
+        lists = {}
         for r in rows:
             a=albums.get(str(r.get('collection_id')))
             if not a:continue # Song.releaseDate is not proof of the album's date/artist.
-            contexts.append(apple_context(r,a))
+            key = str(r['collection_id'])
+            if ((r.get('raw') or {}).get('discCount') != 1 and key.isdigit()
+                    and key not in lists and len(lists) < 5):
+                stage('Уточняем треклист по дискам')
+                try:
+                    detail = _request_json('https://itunes.apple.com/lookup',
+                                           {'id':key, 'country':'US', 'entity':'song', 'limit':200}, 'itunes')
+                    lists[key] = detail.get('results') or []
+                except Exception:
+                    lists[key] = []
+                    warnings.append('Не удалось проверить треклист по дискам.')
+            context = apple_context(r,a,songs=lists.get(key, ()))
+            if candidate(context['track_artist_credit'],context['track_title']):
+                context['history_candidate'] = [artist, title]
+            contexts.append(context)
     except Exception:warnings.append('Apple Music / iTunes не ответил; можно повторить поиск или заполнить поля вручную.')
     from ui.editor import release_options
     known=[*contexts,*verified,*(c for c in release_options(data) if matches(c,artist,title))]
@@ -244,9 +273,11 @@ def merge_options(data,artist,title,album_query,contexts,warnings):
                         if known.get(field):c.setdefault(field,known[field])
         if c.get('track_title'):
             if c.get('track_artist_credit') or c.get('track_artist_credit_items') or c.get('track_artist_aliases'):
-                if not matches(c,artist,title) and not matches_recognized_credit(c,recognized):continue
+                if not matches(c,artist,title) and not matches_recognized_credit(c,recognized) and c.get('history_candidate') != [artist, title]:continue
             elif not same_track(artist,title,artist,c['track_title']):continue
-        key=(c.get('source'),c.get('release_id'),c.get('track_id'),c.get('track_number'))
+        key=(c.get('source'),c.get('release_id'),c.get('track_id'),c.get('country'),
+             c.get('date'),c.get('title'),c.get('track_number'),c.get('track_total'),
+             c.get('disc_number'),c.get('disc_total'))
         if key in seen:continue
         seen.add(key);result.append(c)
     if album_query.strip():

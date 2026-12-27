@@ -64,7 +64,7 @@ final class ReleaseCatalog {
     }
     record Edition(Provider provider, String id, String trackId, String name, String date, String country, String format,
                    String trackTitle, String artist, long length, String group, boolean official, int position) {}
-    record Choice(Edition edition, Map<String, String> tags, String barcode) {}
+    record Choice(Edition edition, Map<String, String> tags, String barcode, boolean later, String types, String review, Map<String, String> storeTags) {}
     record Cover(Edition edition, boolean group, String address, File cachedImage,
                  Bitmap preview, int width, int height, boolean lowDetail) {
         String source() {
@@ -157,8 +157,9 @@ final class ReleaseCatalog {
                 var match = new Edition(Provider.BRAINZ, releaseId, id, name, date(value(release, "date")),
                         value(release, "country"), value(first, "format"), title, credit, length,
                         value(release.optJSONObject("release-group"), "id"), "Official".equals(value(release, "status")), 0);
-                Edition existing = matches.get(releaseId);
-                if (existing == null || priority(query).compare(match, existing) < 0) matches.put(releaseId, match);
+                String key = releaseId + "/" + id;
+                Edition existing = matches.get(key);
+                if (existing == null || priority(query).compare(match, existing) < 0) matches.put(key, match);
             }
         }
         var result = new ArrayList<>(matches.values());
@@ -178,13 +179,8 @@ final class ReleaseCatalog {
         JSONObject data = json(APPLE + "search?media=music&entity=song&country=US&limit=60&term=" + encode(term));
         var found = new LinkedHashMap<String, CoverLinks>();
         collectAppleTracks(query, data, found);
-        if (found.isEmpty() && !cancelled.getAsBoolean() && query.artist().matches("(?i)slugz|snails|ewun|kill the noise")) {
-            String alias = switch (key(query.artist())) {
-                case "slugz" -> "SNAILS";
-                case "snails" -> "SLUGZ";
-                case "ewun" -> "Kill the Noise";
-                default -> "Ewun";
-            };
+        String alias = alternateQuery(query.artist());
+        if (found.isEmpty() && !cancelled.getAsBoolean() && !alias.isEmpty()) {
             collectAppleTracks(query, json(APPLE + "search?media=music&entity=song&country=US&limit=60&term="
                     + encode(alias + " " + query.title())), found);
         }
@@ -208,13 +204,32 @@ final class ReleaseCatalog {
         return result;
     }
 
+    private static String alternateQuery(String artist) {
+        String alternate = artist.replaceFirst("(?i)(?<![\\p{L}\\p{N}])tw0 k1nd(?![\\p{L}\\p{N}])", "TWO KIND");
+        if (alternate.equals(artist))
+            alternate = artist.replaceFirst("(?i)(?<![\\p{L}\\p{N}])two kind(?![\\p{L}\\p{N}])", "Tw0 K1nd");
+        return alternate.equals(artist) ? "" : alternate;
+    }
+
+    // Search candidates only. Recognition and editing still compare strict credits.
+    static boolean appleCandidate(Query query, String title, String artist) {
+        if (matches(query, title, artist)) return true;
+        if (!titleKey(query.title()).equals(titleKey(title))) return false;
+        String variant = alternateQuery(query.artist());
+        if (!variant.isEmpty() && sameArtists(variant, artist)) return true;
+        Set<String> names = artistKeys(artist);
+        if (!names.contains("slugz") || !names.contains("snails")) return false;
+        names.remove("snails");
+        return names.equals(artistKeys(query.artist()));
+    }
+
     private void collectAppleTracks(Query query, JSONObject data, Map<String, CoverLinks> found) {
         for (JSONObject track : objects(data.optJSONArray("results"))) {
             String id = value(track, "collectionId"), song = value(track, "trackId");
             String title = value(track, "trackName"), artist = value(track, "artistName");
             String name = value(track, "collectionName");
             if (!"song".equals(value(track, "kind")) || !STORE_ID.matcher(id).matches()
-                    || !STORE_ID.matcher(song).matches() || !matches(query, title, artist) || !editionMatches(query, name)) continue;
+                    || !STORE_ID.matcher(song).matches() || !appleCandidate(query, title, artist) || !editionMatches(query, name)) continue;
             // Apple song dates can refer to an older single. Resolve the collection when selected.
             var edition = new Edition(Provider.APPLE, id, song, name, "", "US", "",
                     title, LibraryText.credit(artist), track.optLong("trackTimeMillis"), "", true, track.optInt("trackNumber"));
@@ -222,35 +237,43 @@ final class ReleaseCatalog {
         }
     }
 
-    Choice resolve(Edition edition, BooleanSupplier cancelled) throws Exception {
+    Choice resolve(Edition edition, BooleanSupplier cancelled, Documents files) throws Exception {
         return switch (edition.provider()) {
-            case BRAINZ -> brainzChoice(edition, cancelled);
-            case APPLE -> appleChoice(edition);
-            case DEEZER -> deezerChoice(edition);
+            case BRAINZ -> brainzChoice(edition, cancelled, files);
+            case APPLE -> appleChoice(edition, files);
+            case DEEZER -> deezerChoice(edition, files);
         };
     }
 
-    private Choice brainzChoice(Edition edition, BooleanSupplier cancelled) throws Exception {
+    private Choice brainzChoice(Edition edition, BooleanSupplier cancelled, Documents files) throws Exception {
         JSONObject release = brainzJson("release/" + edition.id() + "?fmt=json&inc=artist-credits+recordings+release-groups",
                 cancelled);
         if (cancelled.getAsBoolean()) return null;
+        if (!edition.id().equals(value(release, "id"))) throw new IOException("MusicBrainz вернул другое издание.");
         JSONArray media = release.optJSONArray("media");
         for (JSONObject medium : objects(media)) {
             for (JSONObject track : objects(medium.optJSONArray("tracks"))) {
                 JSONObject recording = track.optJSONObject("recording");
                 if (!edition.trackId().equals(value(recording, "id"))) continue;
                 String title = value(track, "title"), artist = artistCredit(track.optJSONArray("artist-credit"));
-                return choice(edition, title.isEmpty() ? edition.trackTitle() : title,
+                JSONObject group = release.optJSONObject("release-group");
+                String first = value(group, "first-release-date"), issued = value(release, "date");
+                int precision = Math.min(first.length(), issued.length());
+                boolean later = precision >= 4 && first.substring(0, precision).compareTo(issued.substring(0, precision)) < 0;
+                JSONArray types = group == null ? null : group.optJSONArray("secondary-types");
+                Choice facts = choice(edition, title.isEmpty() ? edition.trackTitle() : title,
                         artist.isEmpty() ? edition.artist() : artist, value(release, "title"),
                         artistCredit(release.optJSONArray("artist-credit")), date(value(release, "date")),
-                        number(track.optInt("position"), medium.optInt("track-count")),
-                        number(medium.optInt("position"), media.length()), value(release, "barcode"));
+                        files.positions("brainz", release, edition.trackId(), null), value(release, "barcode"));
+                facts.tags().put("_trackItems", track.optString("artist-credit", "[]"));
+                facts.tags().put("_albumItems", release.optString("artist-credit", "[]"));
+                return new Choice(edition, facts.tags(), facts.barcode(), later, types == null ? "[]" : types.toString(), "", null);
             }
         }
         throw new IOException("Запись больше не найдена в списке треков этого релиза.");
     }
 
-    private Choice appleChoice(Edition edition) throws Exception {
+    private Choice appleChoice(Edition edition, Documents files) throws Exception {
         JSONObject response = json(APPLE + "lookup?id=" + edition.id() + "&entity=song&country=US&limit=200");
         JSONObject album = null, track = null;
         for (JSONObject item : objects(response.optJSONArray("results"))) {
@@ -259,43 +282,47 @@ final class ReleaseCatalog {
             if ("song".equals(value(item, "kind")) && edition.trackId().equals(value(item, "trackId"))) track = item;
         }
         if (album == null || track == null) throw new IOException("Apple Music не вернул альбом и выбранный трек.");
-        int discs = track.optInt("discCount");
         return choice(edition, value(track, "trackName"), value(track, "artistName"), value(album, "collectionName"),
                 value(album, "artistName"), date(value(album, "releaseDate")),
-                number(track.optInt("trackNumber"), discs == 1 ? track.optInt("trackCount") : 0),
-                number(track.optInt("discNumber"), discs), "");
+                files.positions("apple", album, track.toString(), response.optJSONArray("results")), "");
     }
 
-    private Choice deezerChoice(Edition edition) throws Exception {
+    private Choice deezerChoice(Edition edition, Documents files) throws Exception {
         JSONObject track = json(DEEZER + "track/" + edition.trackId());
         JSONObject album = json(DEEZER + "album/" + edition.id());
         if (!edition.trackId().equals(value(track, "id")) || !edition.id().equals(value(album, "id"))
                 || !edition.id().equals(value(track.optJSONObject("album"), "id"))) {
             throw new IOException("Deezer не вернул выбранный трек и релиз.");
         }
-        int discs = 0;
         JSONArray tracks = album.optJSONObject("tracks") == null ? null : album.optJSONObject("tracks").optJSONArray("data");
-        for (JSONObject item : objects(tracks)) discs = Math.max(discs, item.optInt("disk_number"));
+        int count = album.optInt("nb_tracks");
+        if (count > 1 && count <= 200 && (tracks == null || tracks.length() != count
+                || tracks.optJSONObject(0) == null || tracks.optJSONObject(0).optInt("disk_number") == 0)) {
+            try {
+                tracks = json(DEEZER + "album/" + edition.id() + "/tracks?limit=200").optJSONArray("data");
+            } catch (IOException unavailable) {
+                if (stopped) throw unavailable;
+            }
+        }
         String albumArtist = deezerCredit(album);
         return choice(edition, deezerTitle(track), deezerCredit(track), value(album, "title"),
-                albumArtist, date(value(album, "release_date")), number(track.optInt("track_position"),
-                discs == 1 || album.optInt("nb_tracks") == 1 ? album.optInt("nb_tracks") : 0),
-                number(track.optInt("disk_number"), album.optInt("nb_tracks") == 1 ? 1 : discs),
+                albumArtist, date(value(album, "release_date")),
+                files.positions("deezer", album, track.toString(), tracks),
                 value(album, "upc"));
     }
 
     private static Choice choice(Edition edition, String title, String artist, String album, String albumArtist,
-                                 String date, String track, String disc, String barcode) {
+                                 String date, JSONObject numbers, String barcode) {
         var fields = new LinkedHashMap<String, String>();
         fields.put("title", title);
         fields.put("artist", LibraryText.credit(artist));
         fields.put("album", album);
         fields.put("albumartist", LibraryText.credit(albumArtist));
         fields.put("date", date);
-        fields.put("tracknumber", track);
-        fields.put("discnumber", disc);
+        fields.put("tracknumber", numbers.optString("tracknumber"));
+        fields.put("discnumber", numbers.optString("discnumber"));
         fields.put("remixer", remixer(title));
-        return new Choice(edition, fields, barcode.matches("[0-9]{8,14}") ? barcode : "");
+        return new Choice(edition, fields, barcode.matches("[0-9]{8,14}") ? barcode : "", false, "[]", "", null);
     }
 
     Result<Cover> covers(Query query, Edition selected, BooleanSupplier cancelled) {
@@ -571,11 +598,7 @@ final class ReleaseCatalog {
         for (String name : ARTIST_JOIN.split(LibraryText.credit(artists)
                 .replaceAll("(?i)\\bDodge\\s*&\\s*Fuski\\b", "DodgeFuski"))) {
             String normalized = key(name);
-            if (!normalized.isEmpty()) keys.add(switch (normalized) {
-                case "snails" -> "slugz";
-                case "ewun" -> "kill the noise";
-                default -> normalized;
-            });
+            if (!normalized.isEmpty()) keys.add(normalized);
         }
         return keys;
     }
@@ -591,11 +614,14 @@ final class ReleaseCatalog {
     private static String withoutRemixer(String artist, String remixer) {
         if (remixer.isEmpty()) return artist;
         var parts = new ArrayList<String>();
-        String author = key(remixer).replace(" ", "");
+        Set<String> authors = artistKeys(remixer);
+        if (authors.isEmpty() || !artistKeys(artist).containsAll(authors)) return artist;
+        // Never strip just one component of an atomic group.
+        if (artistKeys(artist).contains("dodgefuski")) return artist;
         for (String part : ARTIST_JOIN.split(artist)) {
-            if (!key(part).replace(" ", "").equals(author)) parts.add(part);
+            if (!authors.contains(key(part))) parts.add(part);
         }
-        return !parts.isEmpty() && parts.size() < ARTIST_JOIN.split(artist).length ? String.join(" & ", parts) : artist;
+        return parts.isEmpty() ? artist : String.join(" & ", parts);
     }
 
     static String remixer(String title) {
@@ -676,9 +702,7 @@ final class ReleaseCatalog {
         return day.matches("[0-9]{4}(-[0-9]{2}(-[0-9]{2})?)?") ? day : "";
     }
 
-    private static String number(int position, int total) {
-        return position <= 0 ? "" : total >= position ? position + "/" + total : Integer.toString(position);
-    }
+
 
     private static String encode(String query) throws IOException {
         return URLEncoder.encode(query, "UTF-8").replace("+", "%20");

@@ -10,4 +10,4 @@
 
 В Android включена Java-адаптация алгоритма спектрального отпечатка и формата подписи из MIT-версии [shazamio-core](https://github.com/shazamio/shazamio-core/tree/083d6388c78e388c6fb5dc68c39effe523298daf). [Текст MIT](android/licenses/ShazamIO-Core-MIT.txt).
 
-Исходный архив Mutagen приложен к [Android-релизу](https://github.com/Muzzikon/TagCleaner/releases/tag/android-v1.6.1).
+Исходный архив Mutagen 1.48.1 входит в комплект Android 1.13.0. Архив также приложен к [Android-релизу](https://github.com/Muzzikon/TagCleaner/releases/tag/android-v1.6.1).

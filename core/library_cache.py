@@ -39,6 +39,7 @@ class LibraryCache:
 
     def load(self, files, progress=None, *, cover_session=None):
         from core.scanner import scan_file
+        from core.uniformity import multi_fields
         from ui.editor import FIELDS
         results, fresh = [], []
         with closing(self.connect()) as db, db:
@@ -54,7 +55,14 @@ class LibraryCache:
                         data = json.loads(payload) if payload is not None else None
                     except (ValueError, TypeError, zlib.error):
                         data = None
-                    if not isinstance(data, dict) or data.get('analysis_file_signature') != signature:
+                    # Older scans exposed only the first value of these tags.
+                    partial = isinstance(data,dict) and any(
+                        field in ('artist','albumartist') and data.get(field) != '; '.join(map(str, values))
+                        for field,values in multi_fields(data).items())
+                    if (isinstance(data,dict) and data.get('extension') in ('.m4a','.mp4')
+                            and ';' in (data.get('remixer') or '') and not data.get('_credits_read')):
+                        partial = True
+                    if partial or not isinstance(data, dict) or data.get('analysis_file_signature') != signature:
                         previous=data if isinstance(data,dict) else {}
                         old_cover=previous.get('_ui_cover') or {}
                         old_signature=previous.get('analysis_file_signature') or {}

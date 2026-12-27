@@ -22,7 +22,7 @@ PYTHON = str(ROOT / '.venv-audio' / 'Scripts' / 'python.exe') if getattr(sys, 'f
 os.chdir(ROOT)
 TOKEN = secrets.token_urlsafe(32)
 UI_API_VERSION = 62
-UI_BUILD = '2026.12.20-desktop-ranking'
+UI_BUILD = '2026.12.27-desktop-interface'
 STATE = {'phase':'idle', 'message':'Выберите папку с музыкой', 'done':0, 'total':0,
          'files':[], 'results':[], 'roots':[], 'undo_delete':'', 'prompt':None, 'operations':[], 'log':[],
          'ui_api_version':UI_API_VERSION, 'ui_build':UI_BUILD}
@@ -769,6 +769,38 @@ def result_snapshot(since):
     return {'revision': revision, 'rows': [result_row(item) for item in results]}
 
 
+REVIEW_CACHE = {}
+
+
+def library_review_request(data):
+    from core.library_review import desktop_row, inspect_library, decisions
+    path = ROOT/'config/library_review.json'
+    with LOCK:
+        version = STATE.get('results_revision',0)
+        if STATE['phase'] != 'ready' or data.get('revision') != version:
+            raise ValueError('Библиотека изменилась. Откройте проверку заново.')
+        results = list(STATE['results'])
+        if 'group' in data:
+            session = REVIEW_CACHE.get(data.get('token'))
+            index = data['group']
+            if (not session or session[0]!=version or type(index)!=int or not 0<=index<len(session[1])):
+                raise ValueError('Отчёт устарел. Повторите проверку.')
+            keys = session[1][index]
+            decisions(path,keys,restore=session[2])
+            REVIEW_CACHE.clear()
+    report = inspect_library([desktop_row(item) for item in results],decisions(path),bool(data.get('saved')))
+    token = secrets.token_hex(16)
+    groups = []
+    for group in report['groups']:
+        groups.append([k for member in group['members'] for k in member.pop('keys')])
+    with LOCK:
+        if STATE['phase']!='ready' or version!=STATE.get('results_revision',0):
+            raise ValueError('Библиотека изменилась. Откройте проверку заново.')
+        REVIEW_CACHE.clear()
+        REVIEW_CACHE[token] = (version,groups,report['saved'])
+    return dict(report,token=token,revision=version)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def respond(self, data, status=200, content='application/json; charset=utf-8'):
@@ -795,6 +827,7 @@ class Handler(BaseHTTPRequestHandler):
                     from core.library_sync import TrashStore
                     STATE['undo_delete']=TrashStore(ROOT).latest() or '';STATE['trash_checked']=True
                 data['undo_delete']=STATE['undo_delete']
+                STATE.pop('close_notice',None)
                 data['count']=len(STATE['files']); data['result_count']=len(STATE['results'])
             self.respond(data)
         elif self.path=='/results':
@@ -895,6 +928,8 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers.get('Content-Length',0))
             if not 0<=n<=(23000000 if self.path in ('/cover_import','/cover_queue') else 1000000):raise ValueError('Слишком большой запрос')
             data=json.loads(self.rfile.read(n) or b'{}')
+            if self.path=='/library_review':
+                self.respond(library_review_request(data));return
             if self.path=='/storage_cleanup':
                 with LOCK:
                     if STATE['phase'] not in ('idle','ready','stopped','error'):raise ValueError('Сначала завершите текущую операцию.')
@@ -1025,6 +1060,7 @@ class Handler(BaseHTTPRequestHandler):
                         if data.get(key) not in ('ask','prefer_single','prefer_album','keep_current'):raise ValueError('Неверная настройка')
                     if data.get('artist_name_preference') not in ('historical','current','ask'):raise ValueError('Неверная настройка имени')
                     if not isinstance(data.get('normalize_names'),bool):raise ValueError('Неверный формат настройки')
+                    if data.get('ui_theme','dark') not in ('system','dark','light'):raise ValueError('Неверная тема')
                     prefs.update(data);save_preferences(prefs)
                 elif action=='start':
                     retained=[];files=list(STATE['files']);display_snapshot=None

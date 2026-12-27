@@ -35,7 +35,37 @@ def album_base(value):
     return base or clean(value)
 
 def album_options(base):
-    return (base, base + ' - EP', base + ' - Single')
+    return (base, base + ' EP', base + ' - EP', base + ' - Single')
+
+
+def historical_name(part, field):
+    from core.artist_history import protected_case
+    return field != 'album' and protected_case(part)
+
+
+def repeated_type(value):
+    return bool(re.search(r'(?i)(?:\s+(?:[-–—]\s*)?(?:EP|Single|\(EP\)|\(Single\))){2,}$', clean(value)))
+
+
+def album_scope(row):
+    # Only use information that can survive writing the tags. The track count
+    # belongs to one disc and must not split a multi-disc album.
+    date = clean(row.get('date'))
+    discs = str(row.get('discnumber') or '').partition('/')[2]
+    tracks = str(row.get('tracknumber') or '').partition('/')[2]
+    parts = [date[:4]] if re.match(r'^\d{4}', date) else []
+    if re.fullmatch('[0-9]{1,5}', discs) and int(discs) > 1:
+        parts.append(f'дисков · {int(discs)}')
+    elif re.fullmatch('[0-9]{1,5}', tracks) and int(tracks):
+        parts.append(f'треков · {int(tracks)}')
+    return ' · '.join(parts)
+
+
+def album_context(row):
+    artist = name_key(row.get('albumartist') or row.get('artist'))
+    scope = album_scope(row)
+    return artist + '\n' + scope if artist and scope else artist
+
 
 def group_id(kind,value,context=''):
     if kind == 'album' and context:
@@ -116,8 +146,9 @@ def known_spellings(records):
         for field in ('artist','albumartist','remixer','album'):
             value=clean(d.get(field))
             if value:
-                context=name_key(d.get('albumartist') or d.get('artist')) if field=='album' else ''
+                context=album_context(d) if field=='album' else ''
                 for part in ([value] if field=='album' else credit_names(value)):
+                    if historical_name(part,field):continue
                     choices = result[group_id('album' if field=='album' else 'name',part,context)]
                     choices.add(part)
                     if context:
@@ -138,25 +169,29 @@ def audit_records(records,rules=None,*,reuse=None,changed_paths=None,previous_gr
         for field in ('artist','albumartist','remixer','album'):
             value=clean(d.get(field))
             if not value:continue
-            context=name_key(d.get('albumartist') or d.get('artist')) if field=='album' else ''
+            context=album_context(d) if field=='album' else ''
             for part in ([value] if field=='album' else credit_names(value)):
+                if historical_name(part,field):continue
                 gid=group_id('album' if field=='album' else 'name',part,context)
                 if field == 'album' and context:
-                    albums[gid] = (clean(d.get('albumartist') or d.get('artist')), album_base(part))
+                    albums[gid] = (clean(d.get('albumartist') or d.get('artist')), album_base(part), album_scope(d))
                 buckets[gid][part]+=1;where.setdefault((d['path'],field),[]).append((gid,part))
     groups=[];group_map={}
     if rules['name_variants']:
         for gid,counts in buckets.items():
             chosen=rules['canonical'].get(gid)
-            if len(counts)<2 and (not chosen or chosen in counts):continue
+            repeated = gid in albums and any(repeated_type(name) for name in counts)
+            if len(counts)<2 and (chosen in counts or (not chosen and not repeated)):continue
             variants=sorted(counts,key=lambda v:(-counts[v],v.casefold(),v))
             group={'id':gid,'variants':[{'value':v,'count':counts[v]} for v in variants],
                    'suggested':variants[0],'chosen':chosen,'label':variants[0]}
             if gid in albums:
-                artist, base = albums[gid]
+                artist, base, scope = albums[gid]
                 group['variants'].extend({'value': value, 'count': 0}
                                          for value in album_options(base) if value not in counts)
-                group['label'] = f'Альбом · {artist} — {base}'
+                group['label'] = f'Альбом · {artist} — {base}' + (' · ' + scope if scope else '')
+                if any(re.search(r'(?i)\bEP\b', name) for name in counts):
+                    group['label'] += ' · Проверьте, входит ли EP в название'
             groups.append(group);group_map[gid]=group
     groups.sort(key=lambda g:g['label'].casefold())
     # Rebuild cheap collection-wide spelling groups, but reuse unchanged

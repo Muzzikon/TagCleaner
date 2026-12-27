@@ -136,6 +136,19 @@ class DesktopFiles(unittest.TestCase):
         self.assertEqual(pictures(File(new_path))[0], blob)
         self.assertEqual(new_path.stat().st_mtime_ns, self.modified)
 
+    def test_edition_write_preserves_cover_and_timestamp(self):
+        from ui.editor import release_values
+        data = scanner.scan_file(self.path)
+        values = release_values(data, dict(track_number=4, track_total=10, disc_number=2, disc_total=2))
+        ops = [dict(path=str(self.path), field=k, current=data.get(k) or '', proposed=values[k],
+                    expected_file_signature=data['analysis_file_signature']) for k in ('tracknumber','discnumber')]
+        result = apply_operations_to_file(self.path, ops, self.root / 'backups', dry_run=False)
+        self.assertTrue(result['success'], result)
+        self.assertEqual(self.path.stat().st_mtime_ns, self.modified)
+        self.assertEqual(pictures(File(self.path)), [self.cover])
+        saved = scanner.scan_file(self.path)
+        self.assertEqual((saved['tracknumber'], saved['discnumber']), ('4/10', '2/2'))
+
     def test_tag_write_preserves_cover_custom_tags_and_timestamp(self):
         data = scanner.scan_file(self.path)
         before = self.path.read_bytes()

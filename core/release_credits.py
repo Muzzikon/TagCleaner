@@ -276,4 +276,9 @@ def apply(artist,title,roles):
             return match[1]+canonical_entity_list(featured)
         result_title=re.sub(r'(?i)(\b(?:feat\.?|ft\.?|featuring|with)\s+)([^()\[\]]+)',verified_feature,result_title)
     if featured:result_title=ensure_feature_credit_in_title(result_title,roles.get('feature_role') or 'feat.',canonical_entity_list(featured))
-    return {'artist':artist_credit(canonical_entity_list([*primary,*extras])),'title':result_title}
+    display = canonical_entity_list([*primary,*extras])
+    items = roles['context'].get('track_artist_credit_items') or []
+    if len(primary)==2 and not extras and (re.search(r'(?i)\s+vs\.?\s+',artist)
+            or (items and isinstance(items[0],dict) and re.fullmatch(r'(?i)vs\.?',str(items[0].get('joinphrase') or '').strip()))):
+        display = ' vs. '.join(primary)
+    return {'artist':artist_credit(display),'title':result_title}

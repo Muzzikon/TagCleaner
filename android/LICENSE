@@ -5,10 +5,17 @@ The TagCleaner Android source code is licensed under the GNU General Public
 License, version 2 or (at your option) any later version. The same license
 applies to the shared modules packaged in the Android app:
 
+  core/artist_history.py
   core/cover_tags.py
+  core/credit_style.py
+  core/edition_numbers.py
   core/extra_tags.py
+  core/filename_rules.py
+  core/library_review.py
   core/local_cleanup.py
+  core/naming.py
   core/tag_access.py
+  core/verified_spellings.py
 
 See licenses/GPL-2.0.txt for the full license text and ../THIRD-PARTY.md for
 the terms of bundled third-party components.

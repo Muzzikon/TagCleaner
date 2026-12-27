@@ -129,6 +129,7 @@ final class TrackOrder {
                         new Refresh(confirmed.previous(), settled.signature(), settled.millis()));
             }
             journal.delete();
+            for (Change change : prepared) files.refreshMedia(change.track().uri(), null);
             progress.report(true, prepared.size(), prepared.size());
             return new Result(true, false, "Порядок сохранён · изменено файлов: " + prepared.size(), refreshed);
         } catch (Exception error) {
@@ -195,6 +196,7 @@ final class TrackOrder {
                         throw new IOException("Исходное время не прошло проверку.");
                     }
                 }
+                files.refreshMedia(change.track().uri(), null);
                 Refresh previous = refreshed.get(change.track().uri());
                 refreshed.put(change.track().uri(), new Refresh(
                         previous == null ? original.signature() : previous.previous(),

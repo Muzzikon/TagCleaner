@@ -86,12 +86,12 @@ def editor_album_matches(context, album):
 
 def album_preference(values, records, rules=None):
     """Use a collection rule or two matching manual approvals on distinct tracks."""
-    from core.uniformity import album_base, group_id, name_key
+    from core.uniformity import album_base, group_id, name_key, album_context
     artist = name_key(values.get('albumartist') or values.get('artist'))
     base = name_key(album_base(values.get('album')))
     if not artist or artist == 'various artists' or not base:
         return None
-    explicit = (rules or {}).get('canonical', {}).get(group_id('album', base, artist))
+    explicit = (rules or {}).get('canonical', {}).get(group_id('album', base, album_context(values)))
     if explicit and name_key(album_base(explicit)) == base:
         return explicit
     titles = set()
@@ -100,7 +100,7 @@ def album_preference(values, records, rules=None):
         name = (row.get('_ui_name_approval') or {}).get('album')
         if not name or name != row.get('album') or not row.get('title'):
             continue
-        if name_key(row.get('albumartist') or row.get('artist')) != artist or name_key(album_base(name)) != base:
+        if album_context(row) != album_context(values) or name_key(album_base(name)) != base:
             continue
         titles.add(name_key(row['title']))
         names.add(name)
@@ -111,14 +111,15 @@ def album_preference(values, records, rules=None):
 
 def preferred_spellings(values,rules=None):
     """Apply explicit library choices only to the same literal spelling group."""
-    from core.uniformity import group_id,credit_names,credit_replace,name_key
+    from core.uniformity import group_id,credit_names,credit_replace,name_key,album_context,historical_name
     from core.verified_spellings import field_value
     result=dict(values);chosen=(rules or {}).get('canonical') or {}
     for field in ('artist','albumartist','remixer','album'):
         if field not in result:continue
         value=result.get(field,'')
-        context=name_key(result.get('albumartist') or result.get('artist')) if field=='album' else ''
+        context=album_context(result) if field=='album' else ''
         for part in ([value] if field=='album' else credit_names(value)):
+            if historical_name(part,field):continue
             target=chosen.get(group_id('album' if field=='album' else 'name',part,context))
             if target and name_key(target)==name_key(part):
                 value=target if field=='album' else credit_replace(value,part,target)
@@ -148,8 +149,9 @@ def release_options(data):
     # Searches append choices while an editor may be using an existing index.
     sources.extend(data.get('_ui_extra_releases') or [])
     result, seen = [], set()
-    for context in sources:
-        if not isinstance(context, dict): continue
+    from core.artist_history import options
+    for context in (choice for source in sources if isinstance(source, dict)
+                    for choice in options(source, data.get('_artist_name_preference'))):
         key = json.dumps(context, sort_keys=True, ensure_ascii=True, default=str)
         if key not in seen:
             seen.add(key); result.append(context)
@@ -160,14 +162,11 @@ def release_values(data, context):
     # would keep an empty optional field. Never borrow values from another issue.
     from core.release_titles import title as release_title
     from core.album_artist import release_credit
-    def number(value,total):
-        value=str(value or '')
-        return value+('/'+str(total) if value and total and '/' not in value else '')
+    from core.edition_numbers import numbers
     return {'album':release_title(context),
             'albumartist':release_credit(context),
             'date':str(context.get('date') or ''),
-            'tracknumber':number(context.get('track_position') or context.get('track_number'),context.get('track_total')),
-            'discnumber':number(context.get('disc_number'),context.get('disc_total'))}
+            **numbers(context)}
 
 
 def copyable_release_values(values, writable):
@@ -260,12 +259,18 @@ def edition_score(data, context):
             + 3.926 * bool(position and position == candidate) + 2.100 * proximity)
 
 
-def release_check(data,context,values,index):
+def release_check(data,context,values,index, facts=None):
     # Identity matching gates linking the edition. Manual copying is separate.
     reason=release_choice_reason(data,context,values,allow_duration_mismatch=True)
-    warning=release_duration_warning(data,context)
+    duration_warning=release_duration_warning(data,context)
+    from core.edition_numbers import edition_review
+    review = edition_review(data, facts or release_values(data, context), later=context.get('is_later_issue'),
+                            types=context.get('secondary_types') or ())
+    from core.artist_history import advice
+    history = (context.get('history') or {}).get('note') or advice(context.get('track_artist_credit'))
+    warning = ' '.join(filter(None, (duration_warning, review, history)))
     return {'index':index,'rank':edition_score(data, context),'selectable':not bool(reason),'reason':reason,
-            'requires_duration_review':not reason and bool(warning),'warning':warning}
+            'requires_duration_review':not reason and bool(duration_warning),'warning':warning}
 
 
 def release_checks(data,values):
@@ -293,7 +298,7 @@ def editor_info(data):
         values = release_values(data, context)
         options.append({'context':context, 'values':values, 'copy_values':copyable_release_values(values,copyable),
                         'copy_track':copyable_release_track(data,context,values['album'],copyable),
-                        **release_check(data,context,entered,i)})
+                        **release_check(data,context,entered,i,values)})
     identity = identity_proposal(data)
     plan = data.get('change_plan') or {}
     recognition = identity['values']
@@ -365,11 +370,17 @@ def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_
         if context is None:raise ValueError('Выберите конкретное издание.')
         reason=release_choice_reason(data,context,entered,allow_duration_mismatch=True)
         if reason:raise ValueError(reason)
-        entered={**entered,**release_values(data,context)}
+        facts = release_values(data,context)
+        for key in ('tracknumber','discnumber'):
+            if not facts[key]:
+                facts[key] = original[key]
+        entered={**entered,**facts}
         # Edition facts change together; case-only spelling already entered
         # by the user does not identify a different edition.
         from core.uniformity import name_key
         for f in ('album','albumartist'):
+            if f == 'albumartist' and (context.get('history') or context.get('album_artist_credit_items')):
+                continue
             if original[f] and name_key(original[f])==name_key(entered[f]):entered[f]=original[f]
         entered=preferred_spellings(entered,rules)
         preferred = album_preference(entered, history, rules)
@@ -502,6 +513,14 @@ def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_
         values=chosen_hint['values'];notes.append(chosen_hint['reason'])
     elif apply_release:
         values={**entered,**identity['values']}
+        # A release credit is a display string. Keep existing list boundaries
+        # and any explicit edits instead of flattening them on import.
+        from core.tag_access import CREDIT_FIELDS
+        protected = CREDIT_FIELDS.intersection(multiple)
+        if protected:
+            for name in protected:
+                values[name] = original[name]
+            notes.append('Поля с несколькими исполнителями сохранены. Их можно изменить вручную через точку с запятой.')
         if any(f in multiple or not is_field_writable_for_path(data['path'],f) for f,v in values.items() if v!=original[f]):
             raise ValueError('Поля издания содержат несколько значений или не поддерживают запись. Заполните их вручную.')
         notes.extend(identity['notes'])
@@ -563,7 +582,11 @@ def diagnostic_proposal(data, field, entered):
 def validated_editor_values(values,current):
     """Validate changed date/number fields before Mutagen can touch a file."""
     from core.uniformity import iso_date,number_style
+    from core.tag_access import CREDIT_FIELDS, credit_parts
     result=dict(values)
+    for field in CREDIT_FIELDS:
+        if result[field] != current[field]:
+            result[field] = '; '.join(credit_parts(result[field]))
     for field,label,formatter in (('date','Дата',iso_date),('tracknumber','Номер трека',number_style),('discnumber','Номер диска',number_style)):
         if result[field]==current[field]:continue
         try:result[field]=formatter(result[field].strip())
@@ -609,7 +632,7 @@ def validate_release_choice(data, values, release,*,allow_duration_mismatch=Fals
     if not editor_album_matches(release,values['album']):
         raise ValueError('Альбом отличается от выбранного издания. Выберите подходящее издание или ручное заполнение.')
     expected=release_values(data,release)
-    if any(values[f]!=expected[f] for f in ('date','tracknumber','discnumber')):
+    if any(values[f]!=expected[f] for f in ('date','tracknumber','discnumber') if f=='date' or expected[f]):
         raise ValueError('Дата или номера отличаются от выбранного издания. Выберите его заново либо ручное заполнение без издания, чтобы не смешивать выпуски.')
 
 def draft_operations(data):

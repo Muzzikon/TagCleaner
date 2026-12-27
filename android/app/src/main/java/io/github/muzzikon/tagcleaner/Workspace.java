@@ -117,6 +117,10 @@ final class Workspace {
     ReleaseCatalog.Edition chosenEdition;
     ReleaseCatalog.Choice releaseNotice;
     String renameNotice;
+    record Review(List<Row> rows, JSONObject report) {}
+    Review reviewNotice;
+    private JSONObject draftEdition;
+    private final SharedPreferences editions;
     RecognitionCheck recognitionNotice;
     List<RecognitionCheck> recognitionBatchNotice;
     List<LocalComparison> comparisonNotice;
@@ -128,13 +132,20 @@ final class Workspace {
     int listRevision;
     int detailRevision;
     String message = "";
+    private MediaRefresh mediaRefresh;
+
+    String statusMessage() {
+        if (busy || mediaRefresh == null || message.isEmpty()) return message;
+        String status = mediaRefresh.status();
+        return status.isEmpty() ? message : message + "\n" + status;
+    }
     String search = "";
     int filter;
     boolean showDetail;
     int listIndex;
     int listOffset;
     List<Row> orderPreview;
-    int orderDone, orderTotal;
+    int orderDone, orderTotal, scanDone, scanTotal;
     int recognitionDone, recognitionTotal;
 
     Workspace(Context context) {
@@ -144,6 +155,7 @@ final class Workspace {
         trackOrder = new TrackOrder(files, context.getFilesDir());
         libraryIndex = new LibraryIndex(context.getFilesDir());
         preferences = context.getSharedPreferences("workspace", Context.MODE_PRIVATE);
+        editions = context.getSharedPreferences("review_editions", Context.MODE_PRIVATE);
         albumChoices = context.getSharedPreferences("album_choices", Context.MODE_PRIVATE);
         coverVerdicts = context.getSharedPreferences("cover_verdicts", Context.MODE_PRIVATE);
         editorTab = preferences.getInt("editor_tab", 0);
@@ -252,7 +264,7 @@ final class Workspace {
                 for (Documents.Track track : tracks) {
                     if (reconcileCancelled.get()) return;
                     LibraryIndex.Entry old = previous.get(track.uri());
-                    if (old != null && track.equals(old.track())) {
+                    if (old != null && track.matchesCache(old)) {
                         changed.add(old);
                         continue;
                     }
@@ -364,9 +376,48 @@ final class Workspace {
                 }
             }
             listRevision++;
+            scanDone = done;
+            scanTotal = total;
             message = "Читаем теги · " + done + " из " + total;
             notifyChange();
         });
+    }
+
+    boolean waitingForMedia() { return mediaRefresh != null && mediaRefresh.pending(); }
+    String originalSignature;
+
+    void openFromPlayer(Context context, Uri media, String expected) {
+        search = "";
+        filter = 0;
+        reopen = null;
+        showDetail = true;
+        submit("Открываем трек из Retro Personal…", false,
+                () -> PlayerEditor.resolve(context, files, media, expected), track -> {
+            Row row = new Row(track);
+            rows.add(row);
+            byUri.put(track.uri(), row);
+            open(row);
+        });
+    }
+
+    void acceptExternal(Workspace edited) {
+        if (busy || edited.detail == null) return;
+        var incoming = edited.detail;
+        Row row = byUri.get(incoming.row().track.uri());
+        if (row == null) return;
+        queue.remove(row.key);
+        if (edited.queue.containsKey(row.key)) queue.put(row.key, edited.queue.get(row.key));
+        if (incoming.readFailure() == null) {
+            row.update(incoming.tags());
+            if (detail != null && detail.row() == row) {
+                detail = new Detail(row, incoming.tags(), incoming.backup(), null);
+                queued = edited.queued;
+                resetCatalog();
+                setDraftFromTags();
+            }
+            listRevision++;
+            notifyChange();
+        }
     }
 
     void open(Row row) {
@@ -376,14 +427,14 @@ final class Workspace {
             notifyChange();
             return;
         }
-        openFresh(row);
+        openFresh(row, false);
     }
 
     void refreshTrack() {
-        if (detail != null && !busy) openFresh(detail.row());
+        if (detail != null && !busy) openFresh(detail.row(), true);
     }
 
-    private void openFresh(Row row) {
+    private void openFresh(Row row, boolean rescan) {
         showDetail = true;
         detail = null;
         queued = null;
@@ -392,13 +443,17 @@ final class Workspace {
         Documents.Artwork cover = cover(row);
         submit("Открываем трек…", false, () -> {
             Detail data = readDetail(row);
+            if (rescan && data.readFailure() == null) {
+                files.refreshMedia(row.track.uri(), data.tags().fields());
+            }
             Bitmap preview = cover == null ? null : Documents.preview(cover.file(), Documents.COVER_PREVIEW_EDGE);
             return new Opened(data, preview);
         }, result -> {
             detail = result.detail();
+            if (originalSignature == null) originalSignature = detail.tags().signature();
             if (cover != null) queued = new PreparedCover(cover, result.queuedPreview());
             setDraftFromTags();
-            message = "";
+            message = rescan && detail.readFailure() == null ? "Файл перечитан." : "";
             if (reviewRecognition == row) {
                 reviewRecognition = null;
                 recognitionNotice = audioChecks.get(row);
@@ -548,6 +603,50 @@ final class Workspace {
                 stamp.millis(), tags.coverImage());
     }
 
+    void reviewLibrary(boolean saved, JSONArray receipts) {
+        if (busy) return;
+        var snapshot = new ArrayList<>(rows);
+        var checks = new HashMap<>(audioChecks);
+        submit("Проверяем библиотеку…", true, () -> {
+            JSONArray payload = new JSONArray();
+            for (Row row : snapshot) {
+                if (cancelled.get()) return null;
+                if (row.tags == null || row.error != null) {
+                    payload.put(new JSONObject().put("path", row.key).put("error",true));
+                    continue;
+                }
+                var item = fieldsCopy(row.tags.fields());
+                String signature = row.tags.signature();
+                item.put("path",row.key).put("file",row.track.name()).put("signature",signature)
+                        .put("duration", row.tags.duration());
+                var size = row.tags.fields().optJSONArray("_coverSize");
+                var cover = new JSONObject().put("missing",!row.tags.hasCover());
+                if (size != null) cover.put("width",size.optInt(0)).put("height",size.optInt(1));
+                item.put("cover",cover);
+                var check = checks.get(row);
+                if (check != null && signature.equals(check.signature()) && check.result()!=null
+                        && !check.result().candidates().isEmpty()) {
+                    var top = check.result().candidates().get(0);
+                    var match = new JSONObject().put("artist",top.artist()).put("title",top.title())
+                            .put("source","Shazam · " + top.votes() + " из " + check.result().attempts())
+                            .put("uncertain",top.skewed() || check.result().candidates().size()>1);
+                    item.put("audio",new JSONArray().put(match));
+                }
+                String stored = editions.getString(row.key,"");
+                if (!stored.isEmpty()) {
+                    JSONObject release = new JSONObject(stored);
+                    if (signature.equals(release.optString("signature"))) item.put("edition",release);
+                }
+                payload.put(item);
+            }
+            var report = files.reviewLibrary(payload,saved,receipts);
+            return new Review(snapshot, report);
+        }, review -> {
+            reviewNotice = cancelled.get() ? null : review;
+            message = reviewNotice == null ? "Проверка остановлена." : "Проверено треков · " + snapshot.size();
+        });
+    }
+
     void clean() {
         JSONObject snapshot = fieldsCopy(draft);
         submit("Проверяем текст тегов…", false, () -> files.clean(snapshot), result -> {
@@ -622,10 +721,15 @@ final class Workspace {
         });
     }
 
-    record Album(String artist, String name) {}
+    record Album(String artist, String name, String scope) {}
+
+    private static String albumScope(JSONObject fields) {
+        return LibraryText.scope(fields.optString("date"), fields.optString("tracknumber"), fields.optString("discnumber"));
+    }
 
     Map<Album, List<Row>> albumGroups() {
         var groups = new LinkedHashMap<Album, List<Row>>();
+        var names = new LinkedHashMap<String, Album>();
         for (Row row : rows) {
             if (row.tags == null || row.error != null) continue;
             JSONObject fields = row.tags.fields();
@@ -633,11 +737,15 @@ final class Workspace {
             if (artist.isEmpty()) artist = fields.optString("artist").trim();
             String name = LibraryText.base(fields.optString("album"));
             if (artist.isEmpty() || name.isEmpty()) continue;
-            var album = new Album(artist, name);
+            String scope = albumScope(fields);
+            var proposed = new Album(artist, name, scope);
+            String key = (artist + "\n" + name + "\n" + scope).toLowerCase(Locale.ROOT);
+            var album = names.computeIfAbsent(key, ignored -> proposed);
             groups.computeIfAbsent(album, ignored -> new ArrayList<>()).add(row);
         }
         groups.values().removeIf(group -> group.stream()
-                .map(row -> row.tags.fields().optString("album")).distinct().limit(2).count() < 2);
+                .map(row -> row.tags.fields().optString("album")).distinct().limit(2).count() < 2
+                && !LibraryText.repeatedType(group.get(0).tags.fields().optString("album")));
         return groups;
     }
 
@@ -646,7 +754,8 @@ final class Workspace {
         if (artist.isEmpty()) artist = fields.optString("artist").trim();
         String base = LibraryText.base(fields.optString("album"));
         if (artist.isEmpty() || artist.equalsIgnoreCase("Various Artists") || base.isEmpty()) return "";
-        return (artist + "\n" + base).toLowerCase(Locale.ROOT);
+        String scope = albumScope(fields);
+        return (artist + "\n" + base + (scope.isEmpty() ? "" : "\n" + scope)).toLowerCase(Locale.ROOT);
     }
 
     private void rememberAlbum(JSONObject fields, boolean explicit) {
@@ -678,7 +787,11 @@ final class Workspace {
         for (Row row : group) {
             if (!name.equals(row.tags.fields().optString("album"))) changes.put(row, row.tags.signature());
         }
-        if (changes.isEmpty()) return;
+        if (changes.isEmpty()) {
+            rememberAlbum(group.get(0).tags.fields(), true);
+            setMessage("Название сохранено для этого альбома.");
+            return;
+        }
         Detail opened = detail;
         submit("Обновляем название альбома…", true, () -> {
             int saved = 0;
@@ -734,6 +847,7 @@ final class Workspace {
     void save(Uri export, boolean coverOnly) {
         if (detail == null || detail.readFailure() != null || busy) return;
         Detail selected = detail;
+        JSONObject evidence = coverOnly ? null : draftEdition;
         JSONObject updates = coverOnly ? new JSONObject() : fieldsCopy(draft);
         Documents.Artwork cover = coverOnly ? cover(selected.row()) : null;
         if (coverOnly && (cover == null || !cover.signature().equals(selected.tags().signature()))) {
@@ -774,6 +888,11 @@ final class Workspace {
                         setMessage("Доступ включён. Повторите сохранение выбранного трека.");
                     }
                 } : null, export != null);
+            }
+            if (evidence != null && (saved.result() == Documents.Save.UPDATED || saved.result() == Documents.Save.UNCHANGED)
+                    && detail != null && detail.readFailure() == null) {
+                put(evidence, "signature", detail.tags().signature());
+                editions.edit().putString(detail.row().key, evidence.toString()).apply();
             }
             message = switch (saved.result()) {
                 case UNCHANGED -> "В тегах нет изменений.";
@@ -837,6 +956,7 @@ final class Workspace {
         releases = new ArrayList<>();
         replaceCoverResults(new ArrayList<>());
         chosenEdition = null;
+        draftEdition = null;
         proposedAlbum = null;
         releaseNotice = null;
         showReleaseResults = false;
@@ -1059,15 +1179,36 @@ final class Workspace {
 
     void resolveRelease(ReleaseCatalog.Edition edition) {
         if (detail == null || busy || !releases.contains(edition)) return;
+        JSONObject local = detail.tags().fields();
         submit("Читаем треклист релиза…", true, () -> {
-            ReleaseCatalog.Choice choice = catalog.resolve(edition, cancelled::get);
+            ReleaseCatalog.Choice choice = catalog.resolve(edition, cancelled::get, files);
             if (choice == null) return null;
-            JSONObject formatted = files.clean(new JSONObject(choice.tags()));
+            JSONObject formatted = files.releaseFields(new JSONObject(choice.tags()),
+                    choice.tags().getOrDefault("_trackItems", "[]"), choice.tags().getOrDefault("_albumItems", "[]"));
             var tags = new LinkedHashMap<String, String>();
             for (String field : FIELDS) tags.put(field, formatted.optString(field));
             String preferred = preferredAlbum(formatted);
             if (!preferred.isEmpty()) tags.put("album", preferred);
-            return new ReleaseCatalog.Choice(choice.edition(), tags, choice.barcode());
+            String review = files.reviewEdition(local, formatted, choice.later(), choice.types());
+            JSONObject history = files.historyPreview(edition, formatted);
+            Map<String, String> storeTags = null;
+            if (history.has("artist") && (!formatted.optString("artist").equals(history.optString("artist"))
+                    || !formatted.optString("albumartist").equals(history.optString("albumartist")))) {
+                storeTags = new LinkedHashMap<>(tags);
+                for (String field : new String[]{"artist", "albumartist"}) tags.put(field, history.optString(field));
+            }
+            review = (history.optString("note") + " " + review).trim();
+            boolean preserved = false;
+            for (String field : new String[]{"artist", "albumartist", "remixer"}) {
+                String original = local.optString(field);
+                if (!original.contains(";")) continue;
+                tags.put(field, original);
+                if (storeTags != null) storeTags.put(field, original);
+                preserved = true;
+            }
+            if (preserved) review = (review + " Поля с несколькими значениями сохранены. Измените их вручную в редакторе.").trim();
+            if (tags.equals(storeTags)) storeTags = null;
+            return new ReleaseCatalog.Choice(choice.edition(), tags, choice.barcode(), choice.later(), choice.types(), review, storeTags);
         }, choice -> {
             if (cancelled.get()) message = "Запрос остановлен.";
             else {
@@ -1077,14 +1218,17 @@ final class Workspace {
         });
     }
 
-    void useRelease(ReleaseCatalog.Choice choice) {
+    void useRelease(ReleaseCatalog.Choice choice, Map<String, String> tags) {
         if (detail == null || busy || !releases.contains(choice.edition())) return;
         for (String field : FIELDS) {
-            String value = choice.tags().get(field);
+            String value = tags.get(field);
             if (value != null && !value.isEmpty()) put(draft, field, value);
         }
         proposedAlbum = choice.tags().get("album");
         chosenEdition = choice.edition();
+        draftEdition = new JSONObject(tags);
+        put(draftEdition, "source", chosenEdition.provider().label + " · " + chosenEdition.id());
+        put(draftEdition, "duration", chosenEdition.length()/1000.0);
         detailRevision++;
         setMessage("Данные релиза в черновике. Проверьте поля и подтвердите правки галочкой.");
     }
@@ -1353,6 +1497,10 @@ final class Workspace {
 
     private <T> void submit(String progress, boolean canCancel, Task<T> task, Consumer<T> success) {
         if (busy) return;
+        scanDone = scanTotal = 0;
+        mediaRefresh = files.beginRefresh(() -> {
+            if (!busy && listener != null) listener.run();
+        });
         reconcileCancelled.set(true);
         busy = true;
         this.canCancel = canCancel;
@@ -1378,6 +1526,7 @@ final class Workspace {
     }
 
     void setMessage(String text) {
+        if (!busy) mediaRefresh = null;
         message = text;
         notifyChange();
     }

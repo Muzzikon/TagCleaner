@@ -42,6 +42,9 @@ def reconcile(files, results, roots, progress=None):
         return cached[value]
     if progress:progress('Ищем аудиофайлы в папке',0,0,'')
     discovered = discover_audio(roots) if roots else [str(p) for p in files if Path(p).is_file()]
+    # discover_audio already resolved each path. Keep this cache local to this scan.
+    if roots:
+        cached.update((p, os.path.normcase(p)) for p in discovered)
     actual = {key_for(p):p for p in discovered}
     previous = {key_for(p):p for p in files}
     ordered = [actual.pop(key) for key in previous if key in actual]

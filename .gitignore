@@ -1,4 +1,6 @@
 /.env*
+/.codex-attachments/
+/RetroPersonal/
 /.venv*/
 /.audio-bootstrap/
 /runtime/

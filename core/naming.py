@@ -223,6 +223,44 @@ def _ambiguous_join_is_corroborated(value, references, *, kind):
     return False
 
 
+# Protect literal groups before interpreting join phrases in flat text.
+# Structured credits provide their own boundaries and take precedence.
+GROUP_NAMES = ("Dodge & Fuski", "Camo & Krooked", "Chase & Status", "Above & Beyond", "Earth, Wind & Fire", "X Ambassadors")
+_GROUP = re.compile(r'(?<!\w)(?:' + '|'.join(
+    re.escape(name).replace(r'\ \&\ ', r'\s*&\s*') for name in GROUP_NAMES) + r')(?!\w)', re.I)
+
+
+def _flat_names(text, *, comma=False):
+    """Split outside known group spans without replacing user text with tokens."""
+    spans = [m.span() for m in _GROUP.finditer(text)]
+    separator = r'\s*(?:&|;|(?<=\s)x(?=\s)|×|\bvs\.?(?=\s|$)|\b(?:feat\.?|ft\.?|featuring|with)\s+' + (r'|,' if comma else '') + r')\s*'
+    start = 0
+    names = []
+    for m in re.finditer(separator, text, re.I):
+        if any(m.start() < end and m.end() > begin for begin,end in spans):
+            continue
+        if part := text[start:m.start()].strip():
+            names.append(part)
+        start = m.end()
+    if part := text[start:].strip():
+        names.append(part)
+    return names
+
+
+def display_collaboration(value):
+    """Format equal collaborators only. Never infer roles from commas or 'and'."""
+    if VS_JOIN_RE.search(value) or (X_JOIN_RE.search(value) and '&' in value and not _GROUP.search(value)):
+        return value
+    primary, role, guest = split_feature_credit(value)
+    def render(part):
+        group = _GROUP.search(part)
+        if ',' in part and not group:
+            return part
+        names = _flat_names(part, comma=bool(group))
+        return canonical_entity_list(names) if len(names) > 1 else part
+    return render(primary) + (f' {role} {render(guest)}' if role and guest else '')
+
+
 def canonical_artist_credit(value, references=None):
     """Apple-like final formatting for an already identified Artist credit.
 
@@ -251,7 +289,8 @@ def canonical_artist_credit(value, references=None):
     ]
 
     text = FEATURE_JOIN_RE.sub(" feat. ", text)
-    text = X_JOIN_RE.sub(" & ", text)
+    if not (_contains_internal_ampersand(text) and X_JOIN_RE.search(text)):
+        text = X_JOIN_RE.sub(" & ", text)
     text = re.sub(r"\s*&\s*", " & ", text)
     text = re.sub(r"\s*;\s*", " & ", text)
 
@@ -278,7 +317,7 @@ def canonical_artist_credit(value, references=None):
     text = re.sub(r"\s*&\s*", " & ", text)
     text = re.sub(r"\s+feat\.\s+", " feat. ", text, flags=re.IGNORECASE)
 
-    return clean_spaces(text)
+    return display_collaboration(clean_spaces(text))
 
 
 def _canonical_joinphrase(joinphrase):
@@ -313,29 +352,17 @@ def canonical_entity_list(names):
     * 1 entity: ``A``
     * 2 simple entities: ``A & B``
     * 3+ simple entities: ``A, B & C``
-    * if an entity itself contains `` & ``, use commas between top-level
-      entities to avoid ``Dodge & Fuski & PhaseOne`` ambiguity.
+    * With an internal ampersand, separate all top-level names with x.
     """
     values = [canonical_artist_name(x) for x in (names or []) if clean_spaces(x)]
     if not values:
         return ""
     if len(values) == 1:
         return values[0]
-
+    if any(_contains_internal_ampersand(name) for name in values):
+        return " x ".join(values)
     if len(values) == 2:
-        # If one entity already contains an ampersand, another top-level
-        # ampersand becomes ambiguous: ``Dodge & Fuski & PhaseOne``.
-        # A comma clearly separates the two artist entities.
-        if any(_contains_internal_ampersand(x) for x in values):
-            return ", ".join(values)
-        return f"{values[0]} & {values[1]}"
-
-    # Normal mainstream list punctuation for 3+ entities.  If one of the
-    # final two entities itself contains ``&``, using another final ampersand
-    # is ambiguous, so fall back to commas for the top-level list.
-    if any(_contains_internal_ampersand(x) for x in values[-2:]):
-        return ", ".join(values)
-
+        return " & ".join(values)
     return ", ".join(values[:-1]) + " & " + values[-1]
 
 
@@ -404,25 +431,7 @@ def split_credit_entities(value, references=None):
     ambiguous ``and``/comma joins before splitting.
     """
     text = canonical_artist_credit(value, references=references)
-    if re.search(r'(?i)(?<!\w)Dodge & Fuski(?!\w)', text):
-        parts = re.split(r'(?i)(?<!\w)(Dodge & Fuski)(?!\w)', text)
-        names = []
-        for index, part in enumerate(parts):
-            if index % 2:
-                names.append(part)
-            else:
-                names.extend(split_credit_entities(part.strip(' ,;&')))
-        return names
-    if not text:
-        return []
-
-    text = re.sub(r"\s+(?:feat\.?|with)\s+", " | ", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s+[x×]\s+", " | ", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s*&\s*", " | ", text)
-    text = re.sub(r"\s*,\s*", " | ", text)
-    text = re.sub(r"\s*;\s*", " | ", text)
-
-    return [clean_spaces(part) for part in text.split("|") if clean_spaces(part)]
+    return _flat_names(text, comma=True)
 
 
 def extract_feature_entities_from_title(value, *, known_entities=()):
@@ -530,6 +539,9 @@ def canonical_artist_credit_from_items(artist_credit, *, unique_entities=False):
     """
     roles = artist_roles_from_items(artist_credit,unique_entities=unique_entities)
     primary_text = canonical_entity_list(roles.get("primary"))
+    if len(roles['primary']) == 2 and isinstance(artist_credit,(list,tuple)) and isinstance(artist_credit[0],dict):
+        if _canonical_joinphrase(artist_credit[0].get('joinphrase')) == ' vs. ':
+            primary_text = ' vs. '.join(roles['primary'])
     featured_text = canonical_entity_list(roles.get("featured"))
 
     if featured_text:

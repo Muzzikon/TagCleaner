@@ -94,12 +94,12 @@ def find_recording_track(
         or []
     )
 
-    disc_total = len(media)
+    from core.edition_numbers import brainz_positions
+    positions = brainz_positions(release, recording_id)
+    if not positions:
+        return None
 
-    for medium_index, medium in enumerate(
-        media,
-        start=1,
-    ):
+    for medium in media:
         tracks = (
             medium.get("tracks")
         )
@@ -117,10 +117,7 @@ def find_recording_track(
             or []
         )
 
-        for track_index, track in enumerate(
-            tracks,
-            start=1,
-        ):
+        for track in tracks:
             recording = (
                 track.get("recording")
                 or {}
@@ -131,26 +128,6 @@ def find_recording_track(
                 != recording_id
             ):
                 continue
-
-            track_position = (
-                track.get("position")
-                or track_index
-            )
-
-            track_number = (
-                track.get("number")
-                or str(track_position)
-            )
-
-            track_total = (
-                medium.get("track-count")
-                or len(tracks)
-            )
-
-            disc_number = (
-                medium.get("position")
-                or medium_index
-            )
 
             return {
                 "track_id": (
@@ -209,25 +186,9 @@ def find_recording_track(
                     )
                 ),
 
-                "track_number": (
-                    str(track_number)
-                ),
-
-                "track_position": (
-                    track_position
-                ),
-
-                "track_total": (
-                    track_total
-                ),
-
-                "disc_number": (
-                    disc_number
-                ),
-
-                "disc_total": (
-                    disc_total
-                ),
+                **positions,
+                "track_position": track.get("position"),
+                "printed_number": track.get("number"),
 
                 "medium_format": (
                     medium.get("format")
@@ -498,15 +459,14 @@ def release_context_key(
     context,
 ):
     """
-    Поля, которые реально меняют
-    музыкальные теги файла.
-
-    Два разных MusicBrainz Release
-    считаются эквивалентными для TagCleaner,
-    если эти значения совпадают.
+    Не склеиваем издания с разными ID, территориями или носителями,
+    даже если отдельный трек имеет одинаковые теги.
     """
 
     return (
+        context.get("release_id") or "",
+        context.get("country") or "",
+        context.get("medium_format") or "",
         context.get("title") or "",
         context.get(
             "album_artist_credit"

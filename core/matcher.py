@@ -106,7 +106,8 @@ def split_artists(value, *, known_entities=()):
     from core.verified_spellings import artist_credit
     value = artist_credit(value)
     protected = {}
-    names = sorted(set(known_entities) | {"Dodge & Fuski"}, key=lambda name: (-len(name), name.casefold(), name))
+    from core.naming import GROUP_NAMES
+    names = sorted(set(known_entities) | set(GROUP_NAMES), key=lambda name: (-len(name), name.casefold(), name))
     marker_prefix = 'TagCleanerAtomicArtist'
     while marker_prefix.casefold() in value.casefold() or any(marker_prefix.casefold() in name.casefold() for name in names):
         marker_prefix += '_'
@@ -117,7 +118,7 @@ def split_artists(value, *, known_entities=()):
         if count:
             protected[marker.casefold()] = name
     parts = re.split(
-        r"\s*(?:&|,|;|\bx\b|×|\bvs\.?(?=\s|$)|\b(?:feat\.?|ft\.?|featuring)\s+)\s*",
+        r"\s*(?:&|,|;|(?<=\s)x(?=\s)|×|\bvs\.?(?=\s|$)|\b(?:feat\.?|ft\.?|featuring)\s+)\s*",
         value,
         flags=re.IGNORECASE,
     )

@@ -30,13 +30,28 @@ final class LibraryText {
         return true;
     }
 
+    static boolean repeatedType(String album) {
+        return album.trim().matches("(?i).+(?:\\s+(?:[-–—]\\s*)?(?:EP|Single|\\(EP\\)|\\(Single\\))){2,}$");
+    }
+
+    private static int total(String number) {
+        if (!number.matches("[0-9]{1,5}/[0-9]{1,5}")) return 0;
+        return Integer.parseInt(number.substring(number.indexOf('/') + 1));
+    }
+
+    static String scope(String date, String track, String disc) {
+        String year = date.matches("[0-9]{4}.*") ? date.substring(0, 4) : "";
+        int discs = total(disc), count = total(track);
+        String size = discs > 1 ? "Дисков · " + discs : count > 0 ? "Треков · " + count : "";
+        return year.isEmpty() ? size : size.isEmpty() ? year : year + " · " + size;
+    }
+
     static String base(String album) {
         return TYPE.matcher(album.trim()).replaceFirst("");
     }
 
     static String credit(String value) {
         return value.replaceAll("(?i)\\bHi\\s*,?\\s+I['’\u0060]m Ghost\\b", "Hi I'm Ghost")
-                .replaceAll("(?i)\\bHi I'm Ghost(?:\\s*(?:[,;&]|\\bx\\b)\\s*Hi I'm Ghost\\b)+", "Hi I'm Ghost")
-                .replaceAll("(?i)(^|[,;&]\\s*)(?:SLUGZ\\s*[,;&]\\s*SNAILS|SNAILS\\s*[,;&]\\s*SLUGZ)(?=$|\\s*[,;&])", "$1SLUGZ");
+                .replaceAll("(?i)\\bHi I'm Ghost(?:\\s*(?:[,;&]|\\bx\\b)\\s*Hi I'm Ghost\\b)+", "Hi I'm Ghost");
     }
 }

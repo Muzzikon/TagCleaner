@@ -17,7 +17,7 @@ from core.cover_tags import pictures, set_front_cover
 from core.filename_rules import suggested_filename, validate_filename
 from core.local_cleanup import clean_local_text
 from core.naming import canonical_album_name, canonical_artist_credit, canonical_artist_name, canonical_track_title
-from core.tag_access import SUPPORTED_EXTENSIONS, read_value, read_values, write_value
+from core.tag_access import SUPPORTED_EXTENSIONS, read_value, read_values, write_value, CREDIT_FIELDS, credit_parts
 
 FIELDS = ('title', 'artist', 'album', 'albumartist', 'date', 'tracknumber', 'discnumber', 'remixer')
 BUFFER_SIZE = 256 * 1024
@@ -62,6 +62,33 @@ def fields(audio):
     return {field: read_value(audio, field) for field in FIELDS}
 
 
+def cover_bounds(data):
+    """Read only JPEG/PNG dimensions, without decoding potentially large images."""
+    if data.startswith(b'\x89PNG\r\n\x1a\n') and len(data)>=24 and data[12:16]==b'IHDR':
+        return [int.from_bytes(data[16:20],'big'),int.from_bytes(data[20:24],'big')]
+    if data.startswith(b'\xff\xd8'):
+        i = 2
+        while i+9 <= len(data) and data[i]==255:
+            if data[i+1]==255:
+                i+=1
+                continue
+            marker = data[i+1]
+            size = int.from_bytes(data[i+2:i+4],'big')
+            if marker in (0xda,0xd9) or size<2 or i+size+2>len(data):
+                break
+            if marker in (0xc0,0xc1,0xc2,0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf) and size>=7:
+                return [int.from_bytes(data[i+7:i+9],'big'),int.from_bytes(data[i+5:i+7],'big')]
+            i += 2+size
+    return [0,0]
+
+
+def review_library(payload, path, saved=False, receipts='[]'):
+    from core.library_review import decisions, inspect_library
+    rows = json.loads(payload)
+    known = decisions(path,json.loads(receipts),restore=saved)
+    return json.dumps(inspect_library(rows,known,saved),ensure_ascii=False)
+
+
 def inspect(descriptor, name, artwork_path='', known_artwork=''):
     expected = signature(descriptor)
     with NamedReader(descriptor, name) as reader:
@@ -75,8 +102,32 @@ def inspect(descriptor, name, artwork_path='', known_artwork=''):
     if cover_digest and cover_digest != known_artwork:
         Path(artwork_path).write_bytes(cover)
     return json.dumps({'tags': details, 'duration': duration, 'cover': bool(cover),
-                       'cover_digest': cover_digest, 'signature': json.dumps(expected),
+                       'cover_size': cover_bounds(cover), 'cover_digest': cover_digest, 'signature': json.dumps(expected),
                        'modified': expected[3] // 1_000_000})
+
+
+def edition_numbers(provider, album, song, tracks):
+    from core.edition_numbers import brainz_positions, store_positions, numbers
+    if provider == 'brainz':
+        evidence = brainz_positions(json.loads(album), song)
+    else:
+        evidence = store_positions(provider, json.loads(album), json.loads(song), json.loads(tracks))
+    return json.dumps(numbers(evidence))
+
+
+def history_preview(provider, release_id, song_id, values):
+    from core.artist_history import historical_credit, advice
+    fields = json.loads(values)
+    result = {}
+    if provider == 'APPLE':
+        result = historical_credit(release_id, song_id, fields.get('title'), fields.get('date'),
+                                   fields.get('artist'), fields.get('albumartist'))
+    return json.dumps(result or {'note': advice(fields.get('artist'))})
+
+
+def review_edition(local, selected, later, types):
+    from core.edition_numbers import edition_review
+    return edition_review(json.loads(local), json.loads(selected), later=later, types=json.loads(types))
 
 
 def cleanup(values):
@@ -86,10 +137,33 @@ def cleanup(values):
         if name == 'album':
             return canonical_album_name(clean_local_text(value))
         if name in ('artist', 'albumartist', 'remixer'):
-            return canonical_artist_name(canonical_artist_credit(clean_local_text(value)))
+            value = clean_local_text(value)
+            if ';' in value:
+                return '; '.join(canonical_artist_name(part) for part in credit_parts(value))
+            return canonical_artist_name(canonical_artist_credit(value))
         return value
 
     return json.dumps({name: format_value(name, value) for name, value in json.loads(values).items()})
+
+
+def release_fields(values, track_items='[]', album_items='[]'):
+    from core.credit_style import credit_values
+    from core.naming import canonical_artist_credit_from_items, artist_roles_from_items, canonical_entity_list
+    fields = json.loads(cleanup(values))
+    track = json.loads(track_items)
+    album = json.loads(album_items)
+    if track:
+        fields['artist'] = canonical_artist_credit_from_items(track) or fields.get('artist','')
+    if album:
+        roles = artist_roles_from_items(album, unique_entities=True)
+        if roles['featured']:
+            fields['albumartist'] = canonical_entity_list(roles['primary'])
+        else:
+            fields['albumartist'] = canonical_artist_credit_from_items(album,unique_entities=True)
+    artist, title = fields.get('artist',''), fields.get('title','')
+    if title and artist:
+        fields.update(credit_values(artist, title, allow_with=bool(track)))
+    return json.dumps(fields)
 
 
 def rename_suggestion(filename, values):
@@ -133,6 +207,7 @@ def check_write_target(reader, writer, original):
 
 
 def edit_copy(path, updates, artwork_path, mime, width, height):
+    original_size = path.stat().st_size
     audio = open_audio(path)
     easy = open_audio(path, easy=True) if isinstance(audio, MP4) else audio
     original_cover = pictures(audio)
@@ -140,22 +215,24 @@ def edit_copy(path, updates, artwork_path, mime, width, height):
     changed = {key: value for key, value in updates.items()
                if key in FIELDS and read_value(easy, key) != value}
     blob = Path(artwork_path).read_bytes() if artwork_path else b''
+    replace_cover = bool(blob and original_cover[:1] != [blob])
     if changed:
         if easy.tags is None:
             easy.add_tags()
         for field, value in changed.items():
             write_value(easy, field, value)
-        save_audio(easy, path)
-    if blob and original_cover[:1] != [blob]:
+        save_audio(easy, path, None if replace_cover else original_size)
+    if replace_cover:
         audio = open_audio(path)
         set_front_cover(audio, blob, mime, width, height)
-        save_audio(audio, path)
+        save_audio(audio, path, original_size)
 
     audio = open_audio(path)
     easy = open_audio(path, easy=True) if isinstance(audio, MP4) else audio
     for field, old in original_tags.items():
         if field in changed:
-            valid = read_value(easy, field) == changed[field]
+            valid = (read_values(easy,field) == credit_parts(changed[field]) if field in CREDIT_FIELDS
+                     else read_value(easy, field) == changed[field])
         else:
             valid = read_values(easy, field) == old
         if not valid:
@@ -163,14 +240,27 @@ def edit_copy(path, updates, artwork_path, mime, width, height):
     covers = pictures(audio)
     if (blob and covers[:1] != [blob]) or (not blob and covers != original_cover):
         raise ValueError('Обложка не прошла проверку после записи.')
-    return bool(changed or (blob and original_cover[:1] != [blob]))
+    return bool(changed or replace_cover)
 
 
-def save_audio(audio, path):
+def save_audio(audio, path, original_size):
+    # MediaProvider can skip previously indexed files with unchanged size and
+    # mtime. Only vary the container's own padding, never append arbitrary bytes.
+    # Alternate within a two-byte range, including word-aligned RIFF/AIFF chunks.
+    same_size = path.stat().st_size == original_size
+
+    def padding(info):
+        default = info.get_default_padding()
+        if not same_size or default != info.padding:
+            return default
+        if original_size & 2 and default >= 2:
+            return default - 2
+        return default + 2
+
     if isinstance(audio.tags, ID3) and audio.tags.version[:2] == (2, 3):
-        audio.save(path, v2_version=3, v23_sep=None)
+        audio.save(path, v2_version=3, v23_sep=None, padding=padding)
     else:
-        audio.save(path)
+        audio.save(path, padding=padding)
 
 
 def write_contents(descriptor, staged):

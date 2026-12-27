@@ -18,6 +18,26 @@ mobile = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mobile)
 
 
+class MobileReview(unittest.TestCase):
+    def test_cover_headers(self):
+        png = b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x04\0\0\0\x02\0'
+        jpg = b'\xff\xd8\xff\xe0\0\x04xx\xff\xc2\0\x07\x08\x02\0\x04\0'
+        for data in (png, jpg):
+            self.assertEqual([1024, 512], mobile.cover_bounds(data))
+            self.assertEqual([0, 0], mobile.cover_bounds(data[:-1]))
+
+    def test_review_bridge(self):
+        payload = json.dumps([dict(path='content://example', tracknumber='1/1')])
+        with tempfile.TemporaryDirectory() as d:
+            def review(saved=False, keys=()):
+                return json.loads(mobile.review_library(payload, Path(d)/'saved', saved, json.dumps(keys)))
+            keys = review()['groups'][0]['members'][0]['keys']
+            self.assertEqual(0, review(False, keys)['affected'])
+            self.assertEqual(1, review(True)['affected'])
+            self.assertEqual(0, review(True, keys)['affected'])
+            self.assertEqual(1, review()['affected'])
+
+
 class MobileTags(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -39,6 +59,41 @@ class MobileTags(unittest.TestCase):
         self.modified = 1_698_000_000_123_456_700
         os.utime(self.audio, ns=(self.modified, self.modified))
         self.modified = self.audio.stat().st_mtime_ns
+
+    def test_artist_history_and_project_credits(self):
+        raw = json.dumps(dict(artist='SLUGZ & SNAILS', albumartist='SLUGZ & SNAILS',
+                              title='MINDBREAKER', date='2026-07-31'))
+        result = json.loads(mobile.history_preview('APPLE','6790439306','6790439307',raw))
+        self.assertEqual(result['artist'], 'SLUGZ')
+        self.assertNotIn('artist', json.loads(mobile.history_preview('DEEZER','6790439306','6790439307',raw)))
+        self.assertEqual(json.loads(mobile.cleanup(raw))['artist'], 'SLUGZ & SNAILS')
+
+    def test_edition_bridge_and_embedded_positions(self):
+        song = dict(collectionId=4, trackId=5, trackNumber=1, discNumber=1, discCount=1, trackCount=2)
+        album = dict(collectionId=4, trackCount=2)
+        values = json.loads(mobile.edition_numbers('apple', json.dumps(album), json.dumps(song), '[]'))
+        self.assertEqual(values, {'tracknumber':'1/2','discnumber':'1/1'})
+        self.assertTrue(mobile.edit_copy(self.audio, values, '', '', 0, 0))
+        with self.audio.open('rb') as audio:
+            tags = json.loads(mobile.inspect(audio.fileno(), self.audio.name))['tags']
+        self.assertEqual((tags['tracknumber'], tags['discnumber']), ('1/2','1/1'))
+        self.assertEqual(pictures(File(self.audio)), [b'back cover'])
+
+    def test_release_roles_and_multiple_artists(self):
+        track = [dict(name='Dodge & Fuski',joinphrase=' x '),dict(name='Virtual Riot',joinphrase=' with '),
+                 dict(name='Guest')]
+        album = [dict(name='Dodge & Fuski',joinphrase=' feat. '),dict(name='Guest')]
+        result = json.loads(mobile.release_fields(json.dumps(dict(title='Track')),json.dumps(track),json.dumps(album)))
+        self.assertEqual(result['artist'],'Dodge & Fuski x Virtual Riot')
+        self.assertEqual(result['albumartist'],'Dodge & Fuski')
+        self.assertEqual(result['title'],'Track (with Guest)')
+        fields = dict(artist='Dodge & Fuski; Virtual Riot',remixer='Chime; Ace Aura')
+        self.assertEqual(json.loads(mobile.cleanup(json.dumps(fields))), fields)
+        self.assertTrue(mobile.edit_copy(self.audio,fields,'','',0,0))
+        self.assertTrue(mobile.edit_copy(self.audio,dict(title='Other'),'','',0,0))
+        saved = File(self.audio)
+        self.assertEqual(saved.tags['TPE1'].text,['Dodge & Fuski','Virtual Riot'])
+        self.assertEqual(saved.tags['TPE4'].text,['Chime','Ace Aura'])
 
     def test_cleanup_uses_desktop_title_rules(self):
         values = {
@@ -85,6 +140,29 @@ class MobileTags(unittest.TestCase):
         self.assertEqual(tags['tags']['title'], '語')
         self.assertEqual(tags['tags']['date'], '2018-01-25')
         self.assertTrue(tags['cover'])
+
+    def test_same_length_edits_change_size_without_accumulating_padding(self):
+        sizes = []
+        for i in range(12):
+            title = 'Probe A' if i % 2 == 0 else 'Probe B'
+            self.assertTrue(mobile.edit_copy(self.audio, {'title': title}, '', '', 0, 0))
+            sizes.append(self.audio.stat().st_size)
+            self.assertEqual(mobile.read_value(File(self.audio), 'title'), title)
+            with wave.open(str(self.audio)) as stream:
+                self.assertEqual(stream.readframes(400), bytes(800))
+        self.assertTrue(all(a != b for a, b in zip(sizes, sizes[1:])))
+        self.assertLessEqual(max(sizes) - min(sizes), 4)
+        before = self.audio.read_bytes()
+        self.assertFalse(mobile.edit_copy(self.audio, {'title': title}, '', '', 0, 0))
+        self.assertEqual(before, self.audio.read_bytes())
+
+    def test_equal_size_artwork_replacement_changes_size_and_preserves_back_cover(self):
+        mobile.edit_copy(self.audio, {}, self.image, 'image/jpeg', 64, 64)
+        size = self.audio.stat().st_size
+        self.image.write_bytes(b'alt artwork')
+        self.assertTrue(mobile.edit_copy(self.audio, {}, self.image, 'image/jpeg', 64, 64))
+        self.assertNotEqual(size, self.audio.stat().st_size)
+        self.assertEqual(list(pictures(File(self.audio))), [b'alt artwork', b'back cover'])
 
     def test_cover_preview_is_reused_only_for_identical_embedded_bytes(self):
         preview = self.root / 'preview.image'
