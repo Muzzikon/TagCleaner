@@ -17,8 +17,9 @@ def compatible_values(values, reference):
     """Extend pre-remixer records without clearing an existing file credit."""
     if not isinstance(values,dict): return None
     if set(values) == set(FIELDS): return dict(values)
-    if set(values) == set(FIELDS)-{'remixer'}:
-        return {**values, 'remixer':str(reference.get('remixer') or '')}
+    missing = set(FIELDS) - values.keys()
+    if missing <= {'remixer', 'label'} and values.keys() <= set(FIELDS):
+        return {**values, **{k:str(reference.get(k) or '') for k in missing}}
     return None
 
 def path_key(data):
@@ -294,9 +295,17 @@ def editor_info(data):
     copyable = {name:supported and name not in multiple for name,supported in writable.items()}
     current = current_values(data)
     entered=(data.get('_ui_draft') or {}).get('values') or current
+    from core.extra_tags import edition_ids, imprint_conflict
+    from core.publication_review import history_note
+    ids = data.get('_edition_ids') or edition_ids(data.get('raw_tags'))
     for i, context in enumerate(release_options(data)):
+        codes = context.get('catalog_numbers') or []
+        conflict = imprint_conflict(ids, context.get('release_id'), context.get('barcode'),
+                                    codes[0] if len(codes) == 1 else '') if context.get('imprints') else ''
         values = release_values(data, context)
-        options.append({'context':context, 'values':values, 'copy_values':copyable_release_values(values,copyable),
+        names = context.get('imprints') or []
+        note = history_note(names[0], context.get('date')) if len(names) == 1 else ''
+        options.append({'context':context, 'label_warning':conflict, 'label_note':note, 'values':values, 'copy_values':copyable_release_values(values,copyable),
                         'copy_track':copyable_release_track(data,context,values['album'],copyable),
                         **release_check(data,context,entered,i,values)})
     identity = identity_proposal(data)
@@ -329,7 +338,8 @@ def editor_diagnostics(data, entered, context=None, rules=None, field=None, use_
     from core.release_credits import matches, authority, recognized_credit, matches_recognized_credit
     from core.album_artist import proposal
     from core.editor_identity import format_identity
-    if not isinstance(entered,dict) or set(entered)!=set(FIELDS):
+    entered = compatible_values(entered, data)
+    if entered is None:
         raise ValueError('Нужны текущие значения всех полей редактора.')
     if any(not isinstance(v,str) or len(v)>4096 or any(ord(c)<32 for c in v) for v in entered.values()):
         raise ValueError('Некорректные значения редактора.')
@@ -919,7 +929,7 @@ class WrittenStore:
                     if data is None or key not in verified: continue
                     if not data.get('analysis_file_signature') or item.get('analysis_file_signature') != data['analysis_file_signature']: continue
                     values = current_values(data)
-                    if any(not isinstance(item.get(n),dict) or item[n].get('status')!='KEEP' or str(item[n].get('current') or '')!=values[n] for n in FIELDS if n!='remixer' or n in item): continue
+                    if any(not isinstance(item.get(n),dict) or item[n].get('status')!='KEEP' or str(item[n].get('current') or '')!=values[n] for n in FIELDS if n not in ('remixer','label') or n in item): continue
                     changed = any(op.get('status')=='MANUAL' and op.get('field') in ('artist','title')
                                   and str(op.get('proposed') or '') != str(item[op['field']].get('recognition_proposed') or '')
                                   for op in verified[key].get('operations',[]))

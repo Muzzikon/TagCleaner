@@ -19,7 +19,7 @@ from core.local_cleanup import clean_local_text
 from core.naming import canonical_album_name, canonical_artist_credit, canonical_artist_name, canonical_track_title
 from core.tag_access import SUPPORTED_EXTENSIONS, read_value, read_values, write_value, CREDIT_FIELDS, credit_parts
 
-FIELDS = ('title', 'artist', 'album', 'albumartist', 'date', 'tracknumber', 'discnumber', 'remixer')
+FIELDS = ('title', 'artist', 'album', 'albumartist', 'date', 'tracknumber', 'discnumber', 'remixer', 'label')
 BUFFER_SIZE = 256 * 1024
 
 
@@ -95,6 +95,8 @@ def inspect(descriptor, name, artwork_path='', known_artwork=''):
         audio = open_audio(reader)
         cover = next(iter(pictures(audio)), b'')
         details = fields(open_audio(reader, easy=True) if isinstance(audio, MP4) else audio)
+        from core.extra_tags import edition_ids
+        details['_editionIds'] = edition_ids(audio.tags)
         duration = getattr(audio.info, 'length', 0)
     if expected != signature(descriptor):
         raise ValueError('Файл изменился во время чтения.')
@@ -123,6 +125,38 @@ def history_preview(provider, release_id, song_id, values):
         result = historical_credit(release_id, song_id, fields.get('title'), fields.get('date'),
                                    fields.get('artist'), fields.get('albumartist'))
     return json.dumps(result or {'note': advice(fields.get('artist'))})
+
+
+def publication_links(page, artist, title):
+    from core.publication_review import search_links
+    return json.dumps(search_links(page, artist, title))
+
+
+def publication_offer(page, url, artist, title):
+    from core.release_evidence import parse_page
+    from core.publication_review import offer_summary
+    return json.dumps(offer_summary(parse_page(page, url), artist, title), ensure_ascii=False)
+
+
+def publication_url(url):
+    from core.release_evidence import _url
+    return _url(url)
+
+
+def publication_review(page, url, local):
+    from core.release_evidence import parse_page
+    from core.publication_review import review
+    return json.dumps(review(parse_page(page, url), json.loads(local)), ensure_ascii=False)
+
+
+def label_history_note(name, date):
+    from core.publication_review import history_note
+    return history_note(name, date)
+
+
+def label_warning(local, mbid, barcode, catalog):
+    from core.extra_tags import imprint_conflict
+    return imprint_conflict(json.loads(local).get('_editionIds', {}), mbid, barcode, catalog)
 
 
 def review_edition(local, selected, later, types):

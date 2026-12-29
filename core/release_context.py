@@ -370,6 +370,17 @@ def build_release_context(
             or ""
         ),
 
+        "catalog_numbers": list(dict.fromkeys(
+            item["catalog-number"] for item in release.get("label-info") or []
+            if isinstance(item, dict) and isinstance(item.get("catalog-number"), str)
+            and item["catalog-number"] not in ("", "[none]")
+        )),
+        "imprints": list(dict.fromkeys(
+            name.strip() for entry in release.get("label-info") or []
+            if isinstance(entry, dict) and isinstance(entry.get("label"), dict)
+            and isinstance(name := entry["label"].get("name"), str)
+            and name.strip() and not name.strip().startswith("[")
+        )),
         "barcode": (
             release.get("barcode")
             or ""

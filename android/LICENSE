@@ -7,6 +7,11 @@ applies to the shared modules packaged in the Android app:
 
   core/artist_history.py
   core/cover_tags.py
+  core/cover_urls.py
+  core/imprints.py
+  core/publication_review.py
+  core/release_evidence.py
+  core/release_provenance.py
   core/credit_style.py
   core/edition_numbers.py
   core/extra_tags.py

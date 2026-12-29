@@ -617,7 +617,7 @@ def get_official_releases(
                 params={
                     "recording": recording_id,
                     "status": "official",
-                    "inc": "media+recordings+release-groups+artist-credits",
+                    "inc": "media+recordings+release-groups+artist-credits+labels",
                     "limit": limit,
                     "offset": offset,
                     "fmt": "json",

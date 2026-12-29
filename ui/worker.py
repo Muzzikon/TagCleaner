@@ -82,7 +82,7 @@ builtins.input = ask
 
 def main():
     global library_cache
-    emit('started', pid=os.getpid(), ui_api_version=62)
+    emit('started', pid=os.getpid(), ui_api_version=63)
     request = json.loads(sys.stdin.readline())
     from core.library_cache import LibraryCache
     library_cache = LibraryCache(ROOT/'ui_runtime/library.sqlite3')

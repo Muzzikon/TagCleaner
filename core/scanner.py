@@ -229,6 +229,7 @@ def scan_file(file_path, *, raw_audio=None, return_audio=False):
         getters = EasyID3.Get
     elif isinstance(audio, MP4):
         getters = EasyMP4Tags.Get
+    from core.extra_tags import edition_ids
     raw_tags = extract_raw_tags(path, raw_audio=audio)
     # Freeform MP4 atoms are bytes, so extract_raw_tags intentionally skips them.
     # Recover the decoded text list for the multi-value overwrite guard.
@@ -265,10 +266,12 @@ def scan_file(file_path, *, raw_audio=None, return_audio=False):
         "tracknumber": _scan_value(audio, "tracknumber", getters),
         "discnumber": _scan_value(audio, "discnumber", getters),
         "genre": _scan_value(audio, "genre", getters),
+        "label": _scan_value(audio, "label", getters),
         "remixer": _scan_value(audio, "remixer", getters),
 
         "_credits_read": True,
         "raw_tags": raw_tags,
+        "_edition_ids": edition_ids(audio.tags),
         "tag_findings": tag_findings,
 
         "duration": None,

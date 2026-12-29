@@ -9,6 +9,7 @@
         android:label="TagCleaner"
         android:theme="@style/Theme.TagCleaner"
         android:usesCleartextTraffic="false">
+        <activity android:name=".SourceSearch" android:exported="true" />
         <activity android:name=".PlayerEditor" android:exported="true"
             android:windowSoftInputMode="adjustResize" />
         <activity

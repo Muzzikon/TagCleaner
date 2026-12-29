@@ -246,7 +246,7 @@ final class ReleaseCatalog {
     }
 
     private Choice brainzChoice(Edition edition, BooleanSupplier cancelled, Documents files) throws Exception {
-        JSONObject release = brainzJson("release/" + edition.id() + "?fmt=json&inc=artist-credits+recordings+release-groups",
+        JSONObject release = brainzJson("release/" + edition.id() + "?fmt=json&inc=artist-credits+recordings+release-groups+labels",
                 cancelled);
         if (cancelled.getAsBoolean()) return null;
         if (!edition.id().equals(value(release, "id"))) throw new IOException("MusicBrainz вернул другое издание.");
@@ -265,6 +265,17 @@ final class ReleaseCatalog {
                         artist.isEmpty() ? edition.artist() : artist, value(release, "title"),
                         artistCredit(release.optJSONArray("artist-credit")), date(value(release, "date")),
                         files.positions("brainz", release, edition.trackId(), null), value(release, "barcode"));
+                JSONArray info = release.optJSONArray("label-info");
+                var imprints = new java.util.LinkedHashSet<String>();
+                for (int i = 0; info != null && i < info.length(); i++) {
+                    JSONObject item = info.optJSONObject(i);
+                    if (item == null || item.optJSONObject("label") == null) continue;
+                    String name = value(item.optJSONObject("label"), "name").trim();
+                    if (!name.isEmpty() && !name.startsWith("[")) imprints.add(name);
+                }
+                if (imprints.size() == 1) facts.tags().put("label", imprints.iterator().next());
+                if (info != null && info.length() == 1 && info.optJSONObject(0) != null)
+                    facts.tags().put("_catalog", value(info.optJSONObject(0), "catalog-number"));
                 facts.tags().put("_trackItems", track.optString("artist-credit", "[]"));
                 facts.tags().put("_albumItems", release.optString("artist-credit", "[]"));
                 return new Choice(edition, facts.tags(), facts.barcode(), later, types == null ? "[]" : types.toString(), "", null);
@@ -733,19 +744,37 @@ final class ReleaseCatalog {
         return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
     }
 
+    JSONArray publicationLinks(android.content.Context context, String artist, String title) throws Exception {
+        String url = "https://soundcloud.com/search/sounds?q=" +
+                java.net.URLEncoder.encode(artist + " " + title, "UTF-8");
+        String page = publication(url);
+        return new JSONArray(Documents.sharedModule(context).callAttr("publication_links", page, artist, title).toString());
+    }
+
+    String publication(String address) throws IOException {
+        byte[] data = fetch(address, 2 * 1024 * 1024, true);
+        if (data == null) throw new IOException("Публикация не найдена.");
+        return new String(data, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     private byte[] fetch(String address, int limit) throws IOException {
+        return fetch(address, limit, false);
+    }
+
+    private byte[] fetch(String address, int limit, boolean publication) throws IOException {
         URL url = new URL(address);
         for (int redirect = 0; redirect <= 4; redirect++) {
             String host = url.getHost().toLowerCase(Locale.ROOT);
             if (!"https".equals(url.getProtocol()) || url.getUserInfo() != null || url.getPort() != -1
-                    || !(host.equals("musicbrainz.org") || host.equals("itunes.apple.com") || host.equals("api.deezer.com")
+                    || !(publication ? (host.equals("soundcloud.com") || host.equals("www.soundcloud.com")
+                    || host.equals("m.soundcloud.com")) : host.equals("musicbrainz.org") || host.equals("itunes.apple.com") || host.equals("api.deezer.com")
                     || host.equals("coverartarchive.org") || host.equals("archive.org") || host.endsWith(".archive.org")
                     || host.equals("mzstatic.com") || host.endsWith(".mzstatic.com")
                     || host.equals("dzcdn.net") || host.endsWith(".dzcdn.net"))) {
                 throw new IOException("Каталог перенаправил запрос на неизвестный сервер.");
             }
             var connection = (HttpURLConnection) url.openConnection();
-            connection.setRequestProperty("User-Agent", USER_AGENT);
+            connection.setRequestProperty("User-Agent", publication ? "TagCleaner/1.15 (public release metadata)" : USER_AGENT);
             connection.setConnectTimeout(6000);
             connection.setReadTimeout(6000);
             connection.setInstanceFollowRedirects(false);
@@ -759,6 +788,8 @@ final class ReleaseCatalog {
                     if (target == null) throw new IOException("Сервер не вернул адрес перенаправления.");
                     url = new URL(url, target.replaceFirst("^http://", "https://"));
                 } else if (status == 200) {
+                    if (publication && !String.valueOf(connection.getContentType()).toLowerCase(Locale.ROOT).startsWith("text/html"))
+                        throw new IOException("Ожидается страница SoundCloud.");
                     try (var stream = connection.getInputStream()) {
                         return Documents.readLimited(stream, limit);
                     }

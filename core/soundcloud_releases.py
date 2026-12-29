@@ -60,6 +60,9 @@ def contexts(data,url,artist,title):
             'track_number':str(number) if complete else '', 'track_total':total if complete else None,
             'duration':track['duration']/1000 if isinstance(track.get('duration'),(int,float)) and track['duration']>0 else None,
             'source_note':'Дата из метаданных этого издания в SoundCloud. Номер — позиция в списке треков.'}
+        imprint = str(data.get('label_name') or '').strip()
+        if imprint and not imprint.startswith('['):
+            row['source_note'] += ' Лейбл подборки по данным публикации · ' + imprint[:200]
         artwork=str(data.get('artwork_url') or '')
         if _soundcloud_artwork(artwork):row['image_url']=artwork
         result.append(row)

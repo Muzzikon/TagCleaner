@@ -104,6 +104,11 @@ final class Documents {
         artworkPreview = new File(context.getCacheDir(), "cover-preview");
     }
 
+    static synchronized PyObject sharedModule(Context context) {
+        if (!Python.isStarted()) Python.start(new AndroidPlatform(context.getApplicationContext()));
+        return Python.getInstance().getModule("mobile_tags");
+    }
+
     private PyObject python() throws IOException {
         if (python == null) {
             // This cache can contain staging files left by a terminated process.
@@ -116,8 +121,7 @@ final class Documents {
                     temporary.delete();
                 }
             }
-            if (!Python.isStarted()) Python.start(new AndroidPlatform(context));
-            python = Python.getInstance().getModule("mobile_tags");
+            python = sharedModule(context);
         }
         return python;
     }
@@ -242,6 +246,27 @@ final class Documents {
     JSONObject historyPreview(ReleaseCatalog.Edition edition, JSONObject selected) throws Exception {
         return new JSONObject(python().callAttr("history_preview", edition.provider().name(), edition.id(),
                 edition.trackId(), selected.toString()).toString());
+    }
+
+    org.json.JSONArray publicationLinks(ReleaseCatalog request, JSONObject local) throws Exception {
+        return request.publicationLinks(context, local.getString("artist"), local.getString("title"));
+    }
+
+    String publicationUrl(String value) throws Exception {
+        return python().callAttr("publication_url", value).toString();
+    }
+
+    JSONObject reviewPublication(String page, String url, JSONObject local) throws Exception {
+        return new JSONObject(python().callAttr("publication_review", page, url, local.toString()).toString());
+    }
+
+    String imprintHistory(String name, String date) throws Exception {
+        return python().callAttr("label_history_note", name, date).toString();
+    }
+
+    String imprintWarning(JSONObject local, ReleaseCatalog.Choice choice) throws Exception {
+        return python().callAttr("label_warning", local.toString(), choice.edition().id(),
+                choice.barcode(), choice.tags().getOrDefault("_catalog", "")).toString();
     }
 
     String reviewEdition(JSONObject local, JSONObject selected, boolean later, String types) throws Exception {
@@ -527,6 +552,11 @@ final class Documents {
 
     boolean hasBackup(Uri uri) throws Exception {
         return new File(python().callAttr("backup_path", backups.getPath(), identity(uri)).toString()).isFile();
+    }
+
+    void deleteBackup(Uri uri) throws Exception {
+        File file = new File(python().callAttr("backup_path", backups.getPath(), identity(uri)).toString());
+        if (!file.isFile() || !file.delete()) throw new IOException("Не удалось удалить копию трека.");
     }
 
     BackupStats backupStats() {

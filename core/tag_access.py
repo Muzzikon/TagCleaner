@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The same field mapping for reading, writing and verifying supported containers."""
-from mutagen.id3 import ID3, Frames
+from mutagen.id3 import ID3, Frames, TXXX
 from core.extra_tags import configure_extra_tags
 
 configure_extra_tags()
 
-ID3_FIELDS = {'artist':'TPE1', 'title':'TIT2', 'album':'TALB',
+ID3_FIELDS = {'label':'TXXX:LABEL', 'artist':'TPE1', 'title':'TIT2', 'album':'TALB',
               'albumartist':'TPE2', 'date':'TDRC', 'tracknumber':'TRCK',
               'discnumber':'TPOS', 'genre':'TCON', 'remixer':'TPE4'}
 SUPPORTED_EXTENSIONS = {'.mp3','.flac','.ogg','.opus','.m4a','.mp4','.wav','.aiff','.aif'}
@@ -47,6 +47,14 @@ def read_value(audio, field):
 
 
 def write_value(audio, field, value):
+    if field == 'label':
+        if len(read_values(audio, field)) > 1:
+            raise ValueError('У релиза несколько лейблов. Значения сохранены без изменений.')
+        if isinstance(audio.tags, ID3):
+            audio.tags.pop('TXXX:LABEL', None)
+            if value:
+                audio.tags.add(TXXX(encoding=3, desc='LABEL', text=[value]))
+            return
     values = credit_parts(value) if field in CREDIT_FIELDS else [value]
     if isinstance(audio.tags, ID3):
         frame_id = ID3_FIELDS[field]

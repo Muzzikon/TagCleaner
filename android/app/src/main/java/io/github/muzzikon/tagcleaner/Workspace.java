@@ -31,8 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 final class Workspace {
-    static final String[] FIELDS = {"title", "artist", "album", "albumartist", "date", "tracknumber", "discnumber", "remixer"};
-    static final String[] LABELS = {"Название", "Исполнитель", "Альбом", "Исполнитель альбома", "Дата", "Номер трека", "Номер диска", "Ремиксер"};
+    static final String[] FIELDS = {"title", "artist", "album", "albumartist", "date", "tracknumber", "discnumber", "remixer", "label"};
+    static final String[] LABELS = {"Название", "Исполнитель", "Альбом", "Исполнитель альбома", "Дата", "Номер трека", "Номер диска", "Ремиксер", "Лейбл издания · LABEL"};
     static final int ARTISTS = 6;
     static final String[] FILTERS = {"Все треки", "С обложкой", "Не обработаны", "Обложка не найдена", "Очередь обложек", "Ошибки", "По исполнителю"};
 
@@ -116,6 +116,7 @@ final class Workspace {
     List<ReleaseCatalog.Edition> releases = new ArrayList<>();
     ReleaseCatalog.Edition chosenEdition;
     ReleaseCatalog.Choice releaseNotice;
+    JSONObject publicationNotice;
     String renameNotice;
     record Review(List<Row> rows, JSONObject report) {}
     Review reviewNotice;
@@ -925,6 +926,20 @@ final class Workspace {
         });
     }
 
+    void deleteTrackBackup(Detail selected) {
+        if (selected == null || detail != selected || !selected.backup() || busy) return;
+        submit("Удаляем резервную копию трека…", false, () -> {
+            files.deleteBackup(selected.row().track.uri());
+            return null;
+        }, unused -> {
+            if (detail == selected) {
+                detail = new Detail(selected.row(), selected.tags(), false, selected.readFailure());
+                detailRevision++;
+            }
+            message = "Резервная копия трека удалена.";
+        });
+    }
+
     void restore() {
         if (detail == null || busy) return;
         Detail selected = detail;
@@ -973,6 +988,45 @@ final class Workspace {
         int position = number.matches("[0-9]{1,6}") ? Integer.parseInt(number) : 0;
         return new ReleaseCatalog.Query(artist.trim(), title.trim(), edition.trim(), draft.optString("album").trim(),
                 Math.round(detail.tags().duration() * 1000), position);
+    }
+
+    void inspectPublication(String address) {
+        if (detail == null || busy) return;
+        Detail selected = detail;
+        JSONObject local = new JSONObject();
+        for (String field : new String[]{"title", "artist", "label", "album"}) put(local, field, draft.optString(field));
+        put(local, "duration", selected.tags().duration());
+        ReleaseCatalog request = catalog.newSearch();
+        searchTask = request;
+        busy = canCancel = true;
+        setMessage("Читаем публикацию SoundCloud…");
+        SEARCH.execute(() -> {
+            if (request.stopped()) return;
+            try {
+                JSONObject result;
+                if (address == null) {
+                    var links = files.publicationLinks(request, local);
+                    result = new JSONObject().put("links", links);
+                } else {
+                    String url = files.publicationUrl(address);
+                    result = files.reviewPublication(request.publication(url), url, local);
+                }
+                ui.post(() -> {
+                    if (searchTask != request) return;
+                    searchTask = null;
+                    busy = canCancel = false;
+                    if (detail == selected) publicationNotice = result;
+                    setMessage("");
+                });
+            } catch (Exception error) {
+                ui.post(() -> {
+                    if (searchTask != request) return;
+                    searchTask = null;
+                    busy = canCancel = false;
+                    setMessage("Не удалось прочитать публикацию. Проверьте полную ссылку SoundCloud и доступ к странице.");
+                });
+            }
+        });
     }
 
     void searchReleases(ReleaseCatalog.Query query) {
@@ -1190,6 +1244,13 @@ final class Workspace {
             String preferred = preferredAlbum(formatted);
             if (!preferred.isEmpty()) tags.put("album", preferred);
             String review = files.reviewEdition(local, formatted, choice.later(), choice.types());
+            if (!tags.get("label").isEmpty()) {
+                review = (review + " " + files.imprintHistory(tags.get("label"), formatted.optString("date"))).trim();
+                String warning = files.imprintWarning(local, choice);
+                if (!warning.isEmpty()) {
+                    review = (review + " " + tags.remove("label") + " · " + warning).trim();
+                }
+            }
             JSONObject history = files.historyPreview(edition, formatted);
             Map<String, String> storeTags = null;
             if (history.has("artist") && (!formatted.optString("artist").equals(history.optString("artist"))

@@ -8,6 +8,10 @@ from mutagen.id3 import ID3, TPE4
 def configure_extra_tags():
     # Mutagen calls TPE4 'arranger' by default; Picard's remixer mapping
     # uses the same standard ID3 Interpreter/Remixer/Modifier frame.
+    if 'label' not in EasyID3.valid_keys:
+        EasyID3.RegisterTXXXKey('label', 'LABEL')
+    if 'label' not in EasyMP4Tags.Get:
+        EasyMP4Tags.RegisterFreeformKey('label', 'LABEL')
     if 'remixer' not in EasyID3.valid_keys:
         EasyID3.RegisterTextKey('remixer', 'TPE4')
     if 'remixer' not in EasyMP4Tags.Get:
@@ -43,14 +47,43 @@ def write_remixer(audio, value):
 
 def hydrate_remixer(data):
     """Older compatible checkpoints did not include this field; read it locally."""
-    if 'remixer' in data:
+    if 'remixer' in data and 'label' in data:
         return
     from mutagen import File
     from core.cache_utils import file_signature
     before = file_signature(data['path'])
     if not data.get('analysis_file_signature') or before != data['analysis_file_signature']:
         raise ValueError('Файл изменился. Перепроверьте трек перед редактированием.')
-    value = read_remixer(File(data['path'], easy=True))
+    from core.tag_access import read_value
+    audio = File(data['path'], easy=True)
+    value = read_remixer(audio)
+    imprint = read_value(audio, 'label')
     if file_signature(data['path']) != before:
         raise ValueError('Файл изменился во время чтения ремиксера.')
-    data['remixer'] = value
+    data.setdefault('remixer', value)
+    data['label'] = imprint
+
+
+def edition_ids(tags):
+    """Raw ID3, MP4 and Vorbis identifiers. Never infer an imprint from TPUB."""
+    result = {}
+    for key, value in (tags or {}).items():
+        name = key.casefold().removeprefix('txxx:').removeprefix('----:com.apple.itunes:')
+        if name not in ('musicbrainz album id', 'musicbrainz_albumid', 'barcode', 'catalognumber'):
+            continue
+        field = 'mbid' if name.startswith('musicbrainz') else name
+        for item in getattr(value, 'text', value if isinstance(value, (tuple, list)) else [value]):
+            text = item.decode('utf8', 'replace') if isinstance(item, bytes) else str(item)
+            if text.strip():
+                result.setdefault(field, []).append(text.strip())
+    return result
+
+
+def imprint_conflict(ids, mbid, barcode, catalog):
+    for field, expected in [('mbid', mbid), ('barcode', barcode), ('catalognumber', catalog)]:
+        def normalize(value):
+            text = str(value).strip().casefold()
+            return text.zfill(14) if field == 'barcode' and text.isdigit() else text
+        if expected and any(normalize(v) != normalize(expected) for v in ids.get(field, [])):
+            return 'Не совпадает идентификатор издания (' + field + '). Сверьте лейбл вручную.'
+    return ''

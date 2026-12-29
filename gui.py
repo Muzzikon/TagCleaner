@@ -21,8 +21,8 @@ sys.path.insert(0, str(ROOT))
 PYTHON = str(ROOT / '.venv-audio' / 'Scripts' / 'python.exe') if getattr(sys, 'frozen', False) else sys.executable
 os.chdir(ROOT)
 TOKEN = secrets.token_urlsafe(32)
-UI_API_VERSION = 62
-UI_BUILD = '2026.12.27-desktop-interface'
+UI_API_VERSION = 63
+UI_BUILD = '2026.12.29-publication-review'
 STATE = {'phase':'idle', 'message':'Выберите папку с музыкой', 'done':0, 'total':0,
          'files':[], 'results':[], 'roots':[], 'undo_delete':'', 'prompt':None, 'operations':[], 'log':[],
          'ui_api_version':UI_API_VERSION, 'ui_build':UI_BUILD}
@@ -928,6 +928,40 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers.get('Content-Length',0))
             if not 0<=n<=(23000000 if self.path in ('/cover_import','/cover_queue') else 1000000):raise ValueError('Слишком большой запрос')
             data=json.loads(self.rfile.read(n) or b'{}')
+            if self.path == '/publication_search':
+                from core.cover_pages import _soundcloud_text, soundcloud_enabled
+                from core.publication_review import search_links, offer_summary
+                from core.release_evidence import inspect_publication
+                artist, title = (str(data.get(k) or '').strip()[:250] for k in ('artist','title'))
+                if not artist or not title or not soundcloud_enabled():
+                    raise ValueError('Проверьте исполнителя, название и доступ к SoundCloud.')
+                if not PREVIEW_NETWORK.acquire(blocking=False):
+                    raise ValueError('Дождитесь завершения текущих запросов.')
+                try:
+                    page = _soundcloud_text('https://soundcloud.com/search/sounds', {'q':artist+' '+title})
+                    offers = []
+                    failures = 0
+                    for url in search_links(page, artist, title):
+                        try:
+                            found = offer_summary(inspect_publication(url), artist, title)
+                            if found:
+                                offers.append(found)
+                        except ValueError:
+                            failures += 1
+                    self.respond({'offers':sorted(offers,key=lambda item:item['priority']), 'failures':failures})
+                finally:
+                    PREVIEW_NETWORK.release()
+                return
+            if self.path == '/publication':
+                from core.release_evidence import inspect_publication
+                from core.publication_review import review
+                if not PREVIEW_NETWORK.acquire(blocking=False):
+                    raise ValueError('Дождитесь завершения текущих запросов.')
+                try:
+                    self.respond(review(inspect_publication(data.get('url')), data))
+                finally:
+                    PREVIEW_NETWORK.release()
+                return
             if self.path=='/library_review':
                 self.respond(library_review_request(data));return
             if self.path=='/storage_cleanup':

@@ -24,6 +24,7 @@ WRITABLE_FIELDS = {
     "tracknumber": "tracknumber",
     "discnumber": "discnumber",
     "remixer": "remixer",
+    "label": "label",
 }
 
 
@@ -74,6 +75,8 @@ def make_operation(
         or ""
     )
 
+    if field_name == 'label' and field.get('status') != 'MANUAL':
+        return None
     if field_name in CREDIT_FIELDS and field.get('status') != 'MANUAL':
         from core.uniformity import multi_fields
         if field_name in multi_fields(data):

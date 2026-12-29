@@ -250,6 +250,9 @@ def detect_logical_tag(
     if key.startswith("tcop"):
         return "copyright"
 
+    if key in ('label', 'txxx:label', '----:com.apple.itunes:label'):
+        return 'imprint'
+
     if key.startswith("tpub"):
         return "publisher"
 
@@ -309,7 +312,7 @@ def detect_logical_tag(
 
         "copyright": "copyright",
         "publisher": "publisher",
-        "label": "publisher",
+        "label": "imprint",
         "organization": "publisher",
 
         "encodedby": "encoded_by",
@@ -631,6 +634,7 @@ def classify_tag(
         "lyrics",
         "copyright",
         "publisher",
+        "imprint",
         "genre",
     }:
         return {

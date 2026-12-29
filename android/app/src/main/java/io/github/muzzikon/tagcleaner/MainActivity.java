@@ -779,6 +779,11 @@ public class MainActivity extends Activity {
             state.reviewNotice = null;
             showLibraryReview(review, "", -1);
         }
+        if (state.publicationNotice != null) {
+            var result = state.publicationNotice;
+            state.publicationNotice = null;
+            if (state.detail != null) showPublication(result);
+        }
         if (state.releaseNotice != null) {
             ReleaseCatalog.Choice choice = state.releaseNotice;
             state.releaseNotice = null;
@@ -966,7 +971,7 @@ public class MainActivity extends Activity {
                     14, R.color.accent, false), 0, 10, 0);
         }
         addTagGroup("Трек и участники", 0, 1, 7);
-        addTagGroup("Альбом и нумерация", 2, 3, 4, 5, 6);
+        addTagGroup("Альбом и нумерация", 2, 3, 4, 5, 6, 8);
         add(detailContent, label("Инструменты", 16, R.color.text, true), 8, 10, 0);
         action("Исправить оформление тегов", false, state::clean);
         action("Заполнить из имени файла", false, this::fillFromFilename);
@@ -1007,6 +1012,8 @@ public class MainActivity extends Activity {
             });
             detailActions.add(editor);
             add(group, editor, 0, 10, 0);
+            if ("label".equals(field)) add(group, button("Проверить в SoundCloud", false, this::requestPublication), 0, 6, 0);
+            if ("label".equals(field)) add(group, label("Сверьте лейбл с изданием. Издатель и ℗ сохранятся.", 13, R.color.muted, false), 0, 8, 0);
             if ("artist".equals(field)) {
                 var tip = label("Несколько исполнителей  ·  Подробнее", 13, R.color.accent, true);
                 tip.setMinHeight(dp(44));
@@ -1018,6 +1025,65 @@ public class MainActivity extends Activity {
             }
         }
         add(detailContent, group, 0, 12, 0);
+    }
+
+    private void requestPublication() {
+        var form = column();
+        String artist = state.draft.optString("artist").trim(), title = state.draft.optString("title").trim();
+        if (!artist.isEmpty() && !title.isEmpty()) {
+            add(form, label(artist + " — " + title, 15, R.color.text, true), 0, 6, 0);
+        }
+        var link = catalogField(form, "Или вставьте ссылку на трек или подборку", "");
+        link.setHint("https://soundcloud.com/…");
+        link.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        link.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(2048)});
+        add(form, label("Вставьте полный адрес публикации. Проверим данные страницы без отправки файла.",
+                14, R.color.muted, false), 0, 8, 0);
+        var dialog = new AlertDialog.Builder(this).setTitle("Проверка SoundCloud").setView(editionScroll(form))
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("По ссылке", (d, w) -> state.inspectPublication(link.getText().toString().trim()));
+        if (!artist.isEmpty() && !title.isEmpty()) {
+            dialog.setNeutralButton("По тегам", (d, w) -> state.inspectPublication(null));
+        }
+        var window = dialog.show();
+        var submit = window.getButton(AlertDialog.BUTTON_POSITIVE);
+        submit.setEnabled(false);
+        watch(link, value -> submit.setEnabled(!value.trim().isEmpty()));
+    }
+
+    private void showPublication(org.json.JSONObject result) {
+        var links = result.optJSONArray("links");
+        if (links != null) {
+            if (links.length() == 0) {
+                state.setMessage("Точная версия не найдена. Попробуйте ссылку на публикацию.");
+            } else if (links.length() == 1) {
+                state.inspectPublication(links.optString(0));
+            } else {
+                String[] items = new String[links.length()];
+                for (int i = 0; i < items.length; i++) items[i] = links.optString(i).replace("https://soundcloud.com/", "");
+                new AlertDialog.Builder(this).setTitle("Выберите публикацию")
+                        .setItems(items, (d, i) -> state.inspectPublication(links.optString(i)))
+                        .setNegativeButton("Отмена", null).show();
+            }
+            return;
+        }
+        var form = column();
+        for (String line : result.optString("text").split("\n")) {
+            add(form, label(line, 15, R.color.text, false), 0, 10, 0);
+        }
+        var dialog = new AlertDialog.Builder(this).setTitle("Сведения SoundCloud")
+                .setView(editionScroll(form)).setNegativeButton("Закрыть", null);
+        String name = result.optString("candidate");
+        var selected = state.detail;
+        if (!name.isEmpty() && selected.row().track.writable()) {
+            dialog.setPositiveButton("Лейбл в черновик", (d, w) -> {
+                if (state.detail != selected || state.busy) return;
+                Workspace.put(state.draft, "label", name);
+                state.detailRevision++;
+                state.setMessage("Проверьте лейбл и подтвердите изменения галочкой.");
+            });
+        }
+        dialog.show();
     }
 
     private void showBackupAction(Workspace.Detail data) {
@@ -1371,6 +1437,12 @@ public class MainActivity extends Activity {
         fields.setBackground(shape(R.color.background, R.color.outline, 12));
         fields.setPadding(dp(14), dp(12), dp(14), dp(12));
         var historical = new android.widget.CheckBox(this);
+        var imprint = new android.widget.CheckBox(this);
+        if (!choice.tags().getOrDefault("label", "").isEmpty()) {
+            imprint.setText("Перенести лейбл в черновик");
+            imprint.setTextColor(getColor(R.color.text));
+            add(content, imprint, 0, 8, 0);
+        }
         historical.setChecked(true);
         historical.setText("Как в публикации артиста или лейбла");
         historical.setTextColor(getColor(R.color.text));
@@ -1392,7 +1464,9 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Назад", (view, which) -> showReleaseOptions())
                 .setPositiveButton("Заполнить теги", (view, which) -> {
                     setTab(0);
-                    state.useRelease(choice, historical.isChecked() ? choice.tags() : choice.storeTags());
+                    var chosen = new java.util.LinkedHashMap<>(historical.isChecked() ? choice.tags() : choice.storeTags());
+                    if (!imprint.isChecked()) chosen.remove("label");
+                    state.useRelease(choice, chosen);
                 }).create();
         add(content, button("Обложка этого релиза", false, () -> {
             dialog.dismiss();
@@ -1779,6 +1853,12 @@ public class MainActivity extends Activity {
         var items = new Items();
         if (track) {
             items.group("Трек");
+            Workspace.Detail selected = state.detail;
+            if (selected != null && selected.backup()) {
+                items.item("Удалить резервную копию трека", () -> confirm("Удалить резервную копию?",
+                        "Вернуть прежние теги и обложку из этой копии больше не получится. Музыкальный файл останется на месте.",
+                        "Удалить копию", () -> state.deleteTrackBackup(selected)));
+            }
             items.item("Перечитать теги из файла", () -> confirmDiscard(state::refreshTrack));
         }
         if (!track || split) {
